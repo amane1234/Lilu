@@ -100,6 +100,11 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         x = (uint8_t)(t >> 8);
     }
 
+    /* F3 0F B8 is POPCNT r, r/m: it takes a ModRM byte. The table only knows 0F B8 as JMPE, which has
+     * none, so without this the ModRM, SIB and displacement were left out of the length. */
+    if (hs->opcode2 == 0xb8 && (pref & PRE_F3))
+        cflags = C_MODRM;
+
     if (hs->opcode2) {
         ht = hde64_table + DELTA_PREFIXES;
         if (ht[ht[opcode / 4] + (opcode % 4)] & pref)
