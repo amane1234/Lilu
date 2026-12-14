@@ -11,6 +11,11 @@
 #include <Headers/kern_compat.hpp>
 #include <PrivateHeaders/kern_config.hpp>
 #include <Headers/kern_mach.hpp>
+#if defined(__LP64__)
+// the Mach-O reading is implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build keeps the C++ below
+#define LILU_MACH_RUST 1
+#include "kern_mach_core.h"
+#endif
 #ifdef LILU_COMPRESSION_SUPPORT
 #include <Headers/kern_compression.hpp>
 #endif /* LILU_COMPRESSION_SUPPORT */
@@ -328,6 +333,34 @@ kern_return_t MachInfo::setKernelWriting(bool enable, IOSimpleLock *lock) {
 	return res;
 }
 
+#if defined(LILU_MACH_RUST)
+mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
+	if (!sym_buf) {
+		SYSLOG("mach", "no loaded symbols buffer found");
+		return 0;
+	}
+
+	if (!symboltable_fileoff) {
+		SYSLOG("mach", "no symtable offsets found");
+		return 0;
+	}
+
+	if (!kaslr_slide_set) {
+		SYSLOG("mach", "no slide is present");
+		return 0;
+	}
+
+	// the lookup itself (Rust, kern_mach_core.h) works on the buffer and returns the value without the slide
+	uint64_t value = 0;
+	if (lilu_mach_solve_symbol(sym_buf, sym_size, sym_fileoff, symboltable_fileoff, symboltable_nr_symbols, stringtable_fileoff, symbol, &value)) {
+		DBGLOG("mach", "found symbol %s at 0x%llx (non-aslr 0x%llx)", symbol, value + kaslr_slide, value);
+		// the symbol values are without kernel ASLR so we need to add it
+		return value + kaslr_slide;
+	}
+
+	return 0;
+}
+#else
 mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 	if (!sym_buf) {
 		SYSLOG("mach", "no loaded symbols buffer found");
@@ -377,6 +410,7 @@ mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 
 	return 0;
 }
+#endif /* LILU_MACH_RUST */
 
 kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_context_t ctxt, off_t off) {
 	int error = FileIO::readFileData(buffer, off, HeaderSize, vnode, ctxt);
@@ -508,6 +542,23 @@ kern_return_t MachInfo::readSymbols(vnode_t vnode, vfs_context_t ctxt) {
 	return KERN_FAILURE;
 }
 
+#if defined(LILU_MACH_RUST)
+void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegment, vm_address_t &vmsection, void *&sectionptr, size_t &sectionSize, const char *segmentName, const char *sectionName, cpu_type_t cpu) {
+	lilu_mach_section sect;
+	lilu_mach_find_section_bounds(static_cast<uint8_t *>(ptr), sourceSize, segmentName, sectionName, cpu, &sect);
+
+	vmsegment = vmsection = 0;
+	sectionptr = nullptr;
+	sectionSize = 0;
+	if (sect.found) {
+		vmsegment = static_cast<vm_address_t>(sect.vmsegment);
+		vmsection = static_cast<vm_address_t>(sect.vmsection);
+		sectionptr = static_cast<uint8_t *>(ptr) + sect.section_offset;
+		sectionSize = static_cast<size_t>(sect.section_size);
+		DBGLOG("mach", "found section %s size %llu in segment %s", sectionName, sect.section_size, segmentName);
+	}
+}
+#else
 void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegment, vm_address_t &vmsection, void *&sectionptr, size_t &sectionSize, const char *segmentName, const char *sectionName, cpu_type_t cpu) {
 	vmsegment = vmsection = 0;
 	sectionptr = 0;
@@ -641,6 +692,7 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 		reinterpret_cast<uintptr_t &>(cmd) += cmd->cmdsize;
 	}
 }
+#endif /* LILU_MACH_RUST */
 
 void MachInfo::freeFileBufferResources() {
 	if (file_buf) {
@@ -654,6 +706,31 @@ void MachInfo::freeFileBufferResources() {
 	}
 }
 
+#if defined(LILU_MACH_RUST)
+void MachInfo::processMachHeader(void *header) {
+	lilu_mach_header_info info = {};
+	if (!lilu_mach_process_header(static_cast<uint8_t *>(header), HeaderSize, &info))
+		SYSLOG("mach", "invalid load command in the header of info %s", safeString(objectId));
+
+	// what was found before a malformed command stays valid
+	if (info.have_text) {
+		DBGLOG("mach", "header processing found TEXT");
+		disk_text_addr = info.disk_text_addr;
+	}
+	if (info.have_linkedit) {
+		DBGLOG("mach", "header processing found LINKEDIT");
+		sym_fileoff = info.sym_fileoff;
+		sym_size = static_cast<size_t>(info.sym_size);
+	}
+	if (info.have_symtab) {
+		DBGLOG("mach", "header processing found SYMTAB");
+		symboltable_fileoff = info.symboltable_fileoff;
+		symboltable_nr_symbols = info.symboltable_nr_symbols;
+		stringtable_fileoff = info.stringtable_fileoff;
+		stringtable_size = info.stringtable_size;
+	}
+}
+#else
 void MachInfo::processMachHeader(void *header) {
 	auto mh = static_cast<mach_header_native *>(header);
 	size_t headerSize = sizeof(mach_header_native);
@@ -713,6 +790,7 @@ void MachInfo::processMachHeader(void *header) {
 	}
 #endif
 }
+#endif /* LILU_MACH_RUST */
 
 void MachInfo::updatePrelinkInfo() {
 	if (!prelink_dict && isKernel && file_buf) {
@@ -802,6 +880,30 @@ uint8_t *MachInfo::findImage(const char *identifier, uint32_t &imageSize, mach_v
 	return nullptr;
 }
 
+#if defined(LILU_MACH_RUST)
+kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 *segment) {
+	if (segment->nsects == 0) {
+		return KERN_FAILURE;
+	}
+
+	auto first = reinterpret_cast<section_64 *>(segment + 1);
+	auto last = first + (segment->nsects - 1);
+
+	uint64_t slots = 0, slotsEnd = 0;
+	if (!lilu_mach_address_slots(reinterpret_cast<uint64_t>(hdr), hdr->sizeofcmds, first->addr, last->addr, last->size,
+								 segment->vmaddr, segment->vmsize, &slots, &slotsEnd)) {
+		SYSLOG("mach", "Invalid section address for address slots");
+		return KERN_FAILURE;
+	}
+
+	address_slots = static_cast<mach_vm_address_t>(slots);
+	address_slots_end = static_cast<mach_vm_address_t>(slotsEnd);
+
+	DBGLOG("mach", "activating slots for %s in " PRIKADDR " - " PRIKADDR, objectId, CASTKADDR(address_slots), CASTKADDR(address_slots_end));
+
+	return KERN_SUCCESS;
+}
+#else
 kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 *segment) {
 	auto section = reinterpret_cast<section_64 *>(segment + 1);
 	mach_vm_address_t last_slot_start = 0;
@@ -842,6 +944,7 @@ kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 
 	
 	return KERN_SUCCESS;
 }
+#endif /* LILU_MACH_RUST */
 
 kern_return_t MachInfo::kcGetRunningAddresses(mach_vm_address_t slide) {
 #if defined (__i386__)
@@ -1063,6 +1166,13 @@ void MachInfo::getRunningPosition(uint8_t * &header, size_t &size) {
 	DBGLOG("mach", "getRunningPosition %p of memory %lu size", header, size);
 }
 
+#if defined(LILU_MACH_RUST)
+uint64_t *MachInfo::getUUID(void *header) {
+	if (!header) return nullptr;
+
+	return reinterpret_cast<uint64_t *>(const_cast<uint8_t *>(lilu_mach_find_uuid(static_cast<uint8_t *>(header), HeaderSize)));
+}
+#else
 uint64_t *MachInfo::getUUID(void *header) {
 	if (!header) return nullptr;
 
@@ -1092,6 +1202,7 @@ uint64_t *MachInfo::getUUID(void *header) {
 
 	return nullptr;
 }
+#endif /* LILU_MACH_RUST */
 
 bool MachInfo::loadUUID(void *header) {
 	// Versions older than 10.5 may not have UUIDs on system binaries.

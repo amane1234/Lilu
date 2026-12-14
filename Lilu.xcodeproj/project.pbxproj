@@ -549,6 +549,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 1C748C311C21952C0024EED2 /* Build configuration list for PBXNativeTarget "Lilu" */;
 			buildPhases = (
+				E5A1C0DE0000000000000001 /* Build Rust core */,
 				1C748C221C21952C0024EED2 /* Sources */,
 				1C748C231C21952C0024EED2 /* Frameworks */,
 				1C748C241C21952C0024EED2 /* Headers */,
@@ -597,6 +598,23 @@
 /* End PBXProject section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		E5A1C0DE0000000000000001 /* Build Rust core */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/LiluMachCoreRust/src/lib.rs",
+				"$(PROJECT_DIR)/LiluMachCoreRust/Cargo.toml",
+			);
+			name = "Build Rust core";
+			outputPaths = (
+				"$(PROJECT_DIR)/LiluMachCoreRust/target/obj/lilu_mach_core.o",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "# 32-bit (ACID32) builds use the C++ implementation\nif [[ \"$ARCHS\" == *\"ACID32\"* ]]; then exit 0; fi\nexport PATH=\"$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"\ncd \"${PROJECT_DIR}/LiluMachCoreRust\" && TARGET=x86_64-apple-darwin ./build-object.sh\n";
+		};
 		CE131D691FB723FC0036C3A0 /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -880,7 +898,10 @@
 					"-target",
 					"i386-apple-macos10.4",
 				);
-				OTHER_LDFLAGS = "-static";
+				OTHER_LDFLAGS = (
+					"-static",
+					"$(PROJECT_DIR)/LiluMachCoreRust/target/obj/lilu_mach_core.o",
+				);
 				"OTHER_LDFLAGS[arch=ACID32]" = (
 					"-static",
 					"-target",
@@ -986,7 +1007,10 @@
 					"-target",
 					"i386-apple-macos10.4",
 				);
-				OTHER_LDFLAGS = "-static";
+				OTHER_LDFLAGS = (
+					"-static",
+					"$(PROJECT_DIR)/LiluMachCoreRust/target/obj/lilu_mach_core.o",
+				);
 				"OTHER_LDFLAGS[arch=ACID32]" = (
 					"-static",
 					"-target",
@@ -1153,7 +1177,10 @@
 					"-target",
 					"i386-apple-macos10.4",
 				);
-				OTHER_LDFLAGS = "-static";
+				OTHER_LDFLAGS = (
+					"-static",
+					"$(PROJECT_DIR)/LiluMachCoreRust/target/obj/lilu_mach_core.o",
+				);
 				"OTHER_LDFLAGS[arch=ACID32]" = (
 					"-static",
 					"-target",
