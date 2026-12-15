@@ -600,6 +600,7 @@
 /* Begin PBXShellScriptBuildPhase section */
 		E5A1C0DE0000000000000001 /* Build Rust core */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -615,7 +616,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "# 32-bit (ACID32) builds use the C++ implementation\nif [[ \"$ARCHS\" == *\"ACID32\"* ]]; then exit 0; fi\nexport PATH=\"$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"\ncd \"${PROJECT_DIR}/LiluMachCoreRust\" && TARGET=x86_64-apple-darwin ./build-object.sh\n";
+			shellScript = "# The Rust core (LiluMachCoreRust) for the x86_64 slice; the 32-bit (ACID32) slice always uses the C/C++ code.\n# Build with LILU_RUST=NO (xcodebuild ... LILU_RUST=NO) to use the C/C++ code for x86_64 too: then an empty\n# object takes the place of the Rust one.\nobj=\"${PROJECT_DIR}/LiluMachCoreRust/target/obj/lilu_mach_core.o\"\nif [[ \" ${ARCHS} \" != *\" x86_64 \"* ]]; then exit 0; fi\nif [ \"${LILU_RUST:-YES}\" = \"NO\" ]; then\n  mkdir -p \"$(dirname \"$obj\")\"\n  echo \"\" | xcrun clang -x c -arch x86_64 -c - -o \"$obj\" || exit 1\n  exit 0\nfi\nexport PATH=\"$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"\nif ! command -v cargo >/dev/null; then\n  echo \"error: cargo not found: install Rust (https://rustup.rs) or build with LILU_RUST=NO\"\n  exit 1\nfi\nif command -v rustup >/dev/null && ! rustup target list --installed | grep -qx x86_64-apple-darwin; then\n  rustup target add x86_64-apple-darwin || exit 1\nfi\ncd \"${PROJECT_DIR}/LiluMachCoreRust\" && TARGET=x86_64-apple-darwin ./build-object.sh\n";
 		};
 		CE131D691FB723FC0036C3A0 /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -822,6 +823,7 @@
 				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
 				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
 				GCC_PREPROCESSOR_DEFINITIONS = (
+					"LILU_RUST_$(LILU_RUST)=1",
 					"CAPSTONE_HAS_X86=1",
 					"CAPSTONE_HAS_OSXKERNEL=1",
 					"CAPSTONE_DIET=1",
@@ -839,6 +841,7 @@
 					"${PROJECT_DIR}/${PRODUCT_NAME}",
 				);
 				INFOPLIST_FILE = Lilu/Info.plist;
+				LILU_RUST = YES;
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/$(PROJECT_NAME)$(LOCAL_LIBRARY_DIR)",
@@ -929,6 +932,7 @@
 				GCC_ENABLE_FLOATING_POINT_LIBRARY_CALLS = NO;
 				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
 				GCC_PREPROCESSOR_DEFINITIONS = (
+					"LILU_RUST_$(LILU_RUST)=1",
 					"CAPSTONE_HAS_X86=1",
 					"CAPSTONE_HAS_OSXKERNEL=1",
 					"CAPSTONE_DIET=1",
@@ -946,6 +950,7 @@
 					"${PROJECT_DIR}/${PRODUCT_NAME}",
 				);
 				INFOPLIST_FILE = Lilu/Info.plist;
+				LILU_RUST = YES;
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/$(PROJECT_NAME)$(LOCAL_LIBRARY_DIR)",
@@ -1098,6 +1103,7 @@
 				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
 				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
 				GCC_PREPROCESSOR_DEFINITIONS = (
+					"LILU_RUST_$(LILU_RUST)=1",
 					"CAPSTONE_HAS_X86=1",
 					"CAPSTONE_HAS_OSXKERNEL=1",
 					"CAPSTONE_DIET=1",
@@ -1116,6 +1122,7 @@
 					"${PROJECT_DIR}/${PRODUCT_NAME}",
 				);
 				INFOPLIST_FILE = Lilu/Info.plist;
+				LILU_RUST = YES;
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/$(PROJECT_NAME)$(LOCAL_LIBRARY_DIR)",

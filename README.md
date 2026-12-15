@@ -17,6 +17,12 @@ The prebuilt binaries are available on [releases](https://github.com/vit9696/Lil
 Several existing plugins possibly with code samples are available on [known plugins](https://github.com/vit9696/Lilu/blob/master/KnownPlugins.md) page.
 To compile a plugin copy the debug version of Lilu.kext into its directory.
 
+#### Building
+The 64-bit (x86_64) build uses the Rust implementation in `LiluMachCoreRust` (Mach-O reading, LZVN and LZSS decoding) by default; the 32-bit (ACID32) slice uses the C/C++ code.  
+This needs [Rust](https://rustup.rs) with the `x86_64-apple-darwin` target (the build adds it with `rustup` when missing).  
+To build without Rust, use the C/C++ code for x86_64 too: `xcodebuild -configuration Release LILU_RUST=NO`.  
+Host tests of the Rust code against the C/C++ it replaced: `make -C Tests test-rust`.
+
 #### Configuration
 - Add `-liludbg` to enable debug printing (available in DEBUG binaries).
 - Add `-liludbgall` to enable debug printing in Lilu and all loaded plugins (available in DEBUG binaries).

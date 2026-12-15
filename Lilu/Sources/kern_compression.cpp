@@ -17,8 +17,9 @@
 
 #include <lzvn.h>
 
-#if defined(__LP64__)
-// the LZVN and LZSS decoders are implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build keeps the C below
+#if defined(__LP64__) && !defined(LILU_RUST_NO)
+// the LZVN and LZSS decoders are implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build, and a build
+// with LILU_RUST=NO, keep the C below
 #define LILU_COMPRESSION_RUST 1
 #include "kern_compression_core.h"
 #endif

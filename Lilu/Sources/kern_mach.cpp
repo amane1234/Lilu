@@ -11,8 +11,9 @@
 #include <Headers/kern_compat.hpp>
 #include <PrivateHeaders/kern_config.hpp>
 #include <Headers/kern_mach.hpp>
-#if defined(__LP64__)
-// the Mach-O reading is implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build keeps the C++ below
+#if defined(__LP64__) && !defined(LILU_RUST_NO)
+// the Mach-O reading is implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build, and a build with
+// LILU_RUST=NO, keep the C++ below
 #define LILU_MACH_RUST 1
 #include "kern_mach_core.h"
 #endif
