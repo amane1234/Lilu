@@ -1,6 +1,7 @@
 //! Lilu's Mach-O parsing (the reading parts of MachInfo in kern_mach.cpp) in Rust, with the C ABI of
-//! kern_mach_core.h. `no_std`, no allocation, no globals; the object needs nothing from the kernel except
-//! memcmp/memset. `panic=abort` with a trapping panic handler.
+//! kern_mach_core.h, and the LZVN and LZSS decoders of Compression::decompress() (lzvn.rs, lzss.rs, with the C
+//! ABI of kern_compression_core.h). `no_std`, no allocation, no globals; the object needs nothing from the kernel
+//! except memcmp/memset/memcpy. `panic=abort` with a trapping panic handler.
 //!
 //! The image is untrusted. Every field is read with `read_unaligned` and only after the structure that holds it was
 //! checked to lie inside the buffer. Alignment checks of the C++ (isAligned on the address of a load command) are
@@ -14,11 +15,41 @@
 //!   - findSectionBounds() on a header with an unknown magic used to read the header bytes as load commands; it finds nothing
 //!   - getAddressSlots(): a segment end below the last section's end used to wrap and win the comparison; it is skipped
 
-#![cfg_attr(not(test), no_std)]
+// `fuzzing` is set by cargo-fuzz (fuzz/): the crate then links into a std binary and uses its panic handler
+#![cfg_attr(not(any(test, fuzzing)), no_std)]
 #![allow(clippy::missing_safety_doc)]
 
 use core::ffi::{c_char, c_int};
 use core::ptr::read_unaligned;
+
+pub mod lzss;
+pub mod lzvn;
+
+/// The decoders of Compression::decompress() (kern_compression_core.h). dst must hold dst_size writable bytes
+/// and src src_size readable bytes; either pointer may be NULL when its size is 0. Returns the bytes written.
+#[no_mangle]
+pub unsafe extern "C" fn lilu_lzvn_decode(dst: *mut u8, dst_size: usize, src: *const u8, src_size: usize) -> usize {
+    match buffers(dst, dst_size, src, src_size) {
+        Some((d, s)) => lzvn::decode(d, s),
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lilu_lzss_decode(dst: *mut u8, dst_size: usize, src: *const u8, src_size: usize) -> usize {
+    match buffers(dst, dst_size, src, src_size) {
+        Some((d, s)) => lzss::decode(d, s),
+        None => 0,
+    }
+}
+
+unsafe fn buffers<'a>(dst: *mut u8, dst_size: usize, src: *const u8, src_size: usize) -> Option<(&'a mut [u8], &'a [u8])> {
+    if dst.is_null() || src.is_null() || dst_size == 0 || src_size == 0 {
+        return None;
+    }
+    // The destination is often fresh kalloc memory. The decoders only read destination bytes they wrote before.
+    Some((core::slice::from_raw_parts_mut(dst, dst_size), core::slice::from_raw_parts(src, src_size)))
+}
 
 pub const LILU_MACH_HEADER_INVALID: c_int = 0;
 pub const LILU_MACH_HEADER_NATIVE: c_int = 1;
@@ -52,7 +83,7 @@ const N_STAB: u8 = 0xe0;
 /// the header of an image is read as a buffer of this size (MachInfo::HeaderSize), a fat header must fit it
 const NCMDS_OFFSET: usize = 16;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, fuzzing)))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     // Nothing above should panic. Should one slip in, trap (a kernel panic with a fault address) instead of hanging.

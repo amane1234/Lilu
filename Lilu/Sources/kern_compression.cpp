@@ -17,6 +17,12 @@
 
 #include <lzvn.h>
 
+#if defined(__LP64__)
+// the LZVN and LZSS decoders are implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build keeps the C below
+#define LILU_COMPRESSION_RUST 1
+#include "kern_compression_core.h"
+#endif
+
 //
 // Zlib compression
 // Taken from /apple/xnu/libkern/c++/OSKext.cpp
@@ -83,6 +89,7 @@ struct encode_state {
 	int match_position, match_length;
 };
 
+#if !defined(LILU_COMPRESSION_RUST)
 static size_t decompress_lzss(uint8_t *dst, uint32_t dstlen, const uint8_t *src, uint32_t srclen) {
 	/* ring buffer of size N, with extra F-1 bytes to aid string comparison */
 	uint8_t text_buf[RBSIZE + UPLIM - 1];
@@ -123,6 +130,7 @@ static size_t decompress_lzss(uint8_t *dst, uint32_t dstlen, const uint8_t *src,
 
 	return dst - dststart;
 }
+#endif /* !LILU_COMPRESSION_RUST */
 
 /*
  * initialize state, mostly the trees
@@ -362,10 +370,18 @@ static uint8_t *decompressInternal(uint32_t compression, uint32_t *dstlen, const
 		bool decoded = true;
 		switch (compression) {
 			case Compression::ModeLZSS:
+#if defined(LILU_COMPRESSION_RUST)
+				size = lilu_lzss_decode(decompressedBuf, *dstlen, src, srclen);
+#else
 				size = decompress_lzss(decompressedBuf, *dstlen, src, srclen);
+#endif
 				break;
 			case Compression::ModeLZVN:
+#if defined(LILU_COMPRESSION_RUST)
+				size = lilu_lzvn_decode(decompressedBuf, *dstlen, src, srclen);
+#else
 				size = lzvn_decode_buffer(decompressedBuf, *dstlen, src, srclen);
+#endif
 				break;
 			case Compression::ModeZLIB:
 				decoded = decompress_zlib(decompressedBuf, *dstlen, src, srclen, size);

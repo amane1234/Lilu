@@ -605,6 +605,8 @@
 			);
 			inputPaths = (
 				"$(PROJECT_DIR)/LiluMachCoreRust/src/lib.rs",
+				"$(PROJECT_DIR)/LiluMachCoreRust/src/lzss.rs",
+				"$(PROJECT_DIR)/LiluMachCoreRust/src/lzvn.rs",
 				"$(PROJECT_DIR)/LiluMachCoreRust/Cargo.toml",
 			);
 			name = "Build Rust core";

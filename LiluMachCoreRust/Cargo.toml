@@ -2,7 +2,7 @@
 name = "lilu_mach_core"
 version = "0.1.0"
 edition = "2021"
-description = "Lilu's Mach-O parsing (kern_mach.cpp) in no_std Rust with a C ABI"
+description = "Lilu's Mach-O parsing (kern_mach.cpp) and LZVN/LZSS decoders (kern_compression.cpp) in no_std Rust with a C ABI"
 publish = false
 
 [lib]
@@ -17,3 +17,6 @@ overflow-checks = false
 
 [profile.dev]
 panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

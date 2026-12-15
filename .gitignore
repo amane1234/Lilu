@@ -10,3 +10,4 @@ Lilu/Scripts/custom*
 .svace-dir
 /MacKernelSDK
 /clang32
+/LiluMachCoreRust/target
