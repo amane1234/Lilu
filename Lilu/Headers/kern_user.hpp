@@ -427,6 +427,7 @@ private:
 		evector<PatchRef *, PatchRef::deleter> refs;
 		Page *page {nullptr};
 		vm_address_t pageOff {0};
+		off_t fileOff {0};
 
 		static LookupStorage *create() {
 			auto p = new LookupStorage;

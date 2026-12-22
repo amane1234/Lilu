@@ -178,6 +178,13 @@ kern_return_t MachInfo::initFromFileSystem(const char * const paths[], size_t nu
 				path = tmppath;
 			}
 
+			// a rejected candidate may have left its decompressed image, symbols must not be read from it
+			if (file_buf) {
+				Buffer::deleter(file_buf);
+				file_buf = nullptr;
+			}
+			file_buf_size = 0;
+
 			vnode = NULLVP;
 			errno_t err = vnode_lookup(path, 0, &vnode, ctxt);
 			if (!err) {
@@ -455,6 +462,11 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 					if (cpu == MachCpuTypeNative) {
 						uint32_t offset = arch->offset;
 						if (swapBytes) offset = OSSwapInt32(offset);
+						// offset 0 is the fat header itself and would recurse forever
+						if (offset == 0) {
+							SYSLOG("mach", "invalid fat slice offset");
+							return KERN_FAILURE;
+						}
 						return readMachHeader(buffer, vnode, ctxt, offset);
 					}
 				}
@@ -478,7 +490,7 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 						uint32_t dec  = OSSwapInt32(header->decompressed);
 						DBGLOG("mach", "decompressing %u bytes (estimated %u bytes) with %X compression mode", comp, dec, header->compression);
 
-						if (header->decompressed > HeaderSize) {
+						if (dec >= HeaderSize) {
 							if (file_buf) Buffer::deleter(file_buf);
 							file_buf = Compression::decompress(header->compression, dec, compressedBuf, comp);
 							// Try again
@@ -489,7 +501,7 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 								continue;
 							}
 						} else {
-							SYSLOG("mach", "decompression disallowed due to low out size %u", header->decompressed);
+							SYSLOG("mach", "decompression disallowed due to low out size %u", dec);
 						}
 						Buffer::deleter(compressedBuf);
 					}
@@ -1064,6 +1076,12 @@ kern_return_t MachInfo::getRunningAddresses(mach_vm_address_t slide, size_t size
 		running_mh = nullptr;
 		running_text_addr = 0;
 		memory_size = 0;
+		// symbols of a kext in a kernel collection point into the previous load, look them up again
+		if (sym_buf_ro) {
+			sym_buf = nullptr;
+			sym_buf_ro = false;
+			symboltable_fileoff = 0;
+		}
 	}
 
 	if (kaslr_slide_set) return KERN_SUCCESS;

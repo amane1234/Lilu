@@ -24,7 +24,7 @@ build/mach_diff: MachDiff.cpp MachReference.hpp MachCompat.h ../Lilu/Sources/ker
 # lzvn.c as the kext builds it, with stand-ins for its two kernel headers
 build/lzvn.o: ../lzvn/lzvn.c ../lzvn/lzvn.h
 	mkdir -p build
-	$(CC) -std=gnu11 -g -O1 -w $(SAN) -Icompat -I../lzvn -c ../lzvn/lzvn.c -o $@
+	$(CC) -std=gnu11 -g -O1 -w $(SAN) -idirafter compat -I../lzvn -c ../lzvn/lzvn.c -o $@
 
 build/compression_diff: CompressionDiff.cpp CompressionReference.hpp ../Lilu/Sources/kern_compression_core.h build/lzvn.o build/rust-object
 	$(CXX) $(CXXFLAGS) -Wno-sign-compare -Wno-parentheses CompressionDiff.cpp build/lzvn.o $(RUST_OBJ) -o $@

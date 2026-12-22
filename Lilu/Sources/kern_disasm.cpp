@@ -243,7 +243,7 @@ mach_vm_address_t Disassembler::disasmSig(mach_vm_address_t addr, evector<Disasm
 				}
 
 				if (result[i+j].id == sig[j]->ins && (sig[j]->ins != X86_INS_CALL ||
-					(sig[j]->ins == X86_INS_CALL && (!sig[j]->sub || (sig[j]->sub && result[i+j].detail->x86.operands[0].type == X86_OP_IMM))))) {
+					(sig[j]->ins == X86_INS_CALL && (!sig[j]->sub || (sig[j]->sub && result[i+j].detail && result[i+j].detail->x86.operands[0].type == X86_OP_IMM))))) {
 					if (sig[j]->addr || j == 0)
 						needed_addr = result[i+j].address;
 				} else {

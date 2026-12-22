@@ -319,8 +319,16 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *patch, uint8_t *starting
 		currentAddress = startingAddress;
 
 	uint8_t *endingAddress = kextAddress + kextSize;
-	if (maxSize > 0 && endingAddress > startingAddress + maxSize)
-		endingAddress = startingAddress + maxSize;
+	uint8_t *maxBase = startingAddress ? startingAddress : kextAddress;
+	if (maxSize > 0 && endingAddress > maxBase + maxSize)
+		endingAddress = maxBase + maxSize;
+
+	if (patch->size == 0 || endingAddress < currentAddress || static_cast<size_t>(endingAddress - currentAddress) < patch->size) {
+		SYSLOG("patcher", "lookup patch of %lu bytes does not fit the searched area", patch->size);
+		code = Error::MemoryIssue;
+		return;
+	}
+	// The last address a match can start at
 	endingAddress -= patch->size;
 
 	size_t changes {0};
@@ -331,14 +339,15 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *patch, uint8_t *starting
 		return;
 	}
 
-	for (size_t i = 0; currentAddress < endingAddress && (i < patch->count || patch->count == 0); i++) {
-		while (currentAddress < endingAddress && memcmp(currentAddress, patch->find, patch->size) != 0)
+	for (size_t i = 0; currentAddress <= endingAddress && (i < patch->count || patch->count == 0); i++) {
+		while (currentAddress <= endingAddress && memcmp(currentAddress, patch->find, patch->size) != 0)
 			currentAddress++;
 
-		if (currentAddress != endingAddress) {
+		if (currentAddress <= endingAddress) {
 			for (size_t j = 0; j < patch->size; j++)
 				currentAddress[j] = patch->replace[j];
 			changes++;
+			currentAddress++;
 		}
 	}
 
@@ -348,7 +357,7 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *patch, uint8_t *starting
 		return;
 	}
 
-	if (changes != patch->count) {
+	if (patch->count ? changes != patch->count : changes == 0) {
 		SYSLOG_COND(ADDPR(debugEnabled), "patcher", "lookup patching applied only %lu patches out of %lu", changes, patch->count);
 		code = Error::MemoryIssue;
 	}
@@ -497,10 +506,11 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 		argument = Patch::create<Patch::Variant::U32>(from + offsetof(FunctionPatch, s.argument), patch.s.argument);
 	}
 
-	if (!opcode || !argument || (absolute && !disp)) {
+	if (!opcode || !argument || ((absolute || addressSlot) && !disp)) {
 		SYSLOG("patcher", "cannot create the necessary patches");
 		code = Error::MemoryIssue;
-		Patch::deleter(opcode); Patch::deleter(argument);
+		if (opcode) Patch::deleter(opcode);
+		if (argument) Patch::deleter(argument);
 		if (disp) Patch::deleter(disp);
 		return EINVAL;
 	}
@@ -541,19 +551,23 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 		MachInfo::setKernelWriting(false, kernelWriteLock);
 
 		if (revertible) {
-			auto oidx = kpatches.push_back<4>(opcode);
-			auto aidx = kpatches.push_back<4>(argument);
-			auto didx = disp ? kpatches.push_back<4>(disp) : 0;
+			bool oidx = kpatches.push_back<4>(opcode);
+			bool aidx = kpatches.push_back<4>(argument);
+			bool didx = disp ? kpatches.push_back<4>(disp) : false;
 
 			if (oidx && aidx && (!disp || didx))
 				return trampoline;
 
 			SYSLOG("patcher", "failed to store patches for later removal, you are in trouble");
+			// The stored ones are the last elements, erasing frees them. Free the rest here.
 #ifndef __clang_analyzer__
-			if (oidx) kpatches.erase(oidx);
-			if (aidx) kpatches.erase(aidx);
-			if (didx) kpatches.erase(didx);
+			for (size_t i = oidx + aidx + didx; i > 0; i--)
+				kpatches.erase(kpatches.last());
+			if (!oidx) Patch::deleter(opcode);
+			if (!aidx) Patch::deleter(argument);
+			if (disp && !didx) Patch::deleter(disp);
 #endif
+			return trampoline;
 		}
 	}
 
@@ -650,6 +664,9 @@ bool KernelPatcher::findPattern(const void *pattern, const void *patternMask, si
 
 bool KernelPatcher::findAndReplaceWithMask(void *data, size_t dataSize, const void *find, size_t findSize, const void *findMask, size_t findMaskSize, const void *replace, size_t replaceSize, const void *replaceMask, size_t replaceMaskSize, size_t count, size_t skip) {
 	if (dataSize < findSize) return false;
+	// the masks, and a masked replacement, are accessed for findSize bytes
+	if (findMask && findMaskSize < findSize) return false;
+	if (replaceMask && (replaceSize < findSize || replaceMaskSize < findSize)) return false;
 	
 	uint8_t *d = (uint8_t *) data;
 	const uint8_t *repl = (const uint8_t *) replace;
@@ -672,6 +689,10 @@ bool KernelPatcher::findAndReplaceWithMask(void *data, size_t dataSize, const vo
 			dataOffset += findSize;
 			continue;
 		}
+
+		// a longer replacement must not run past the end of the data
+		if (replaceMask == nullptr && replaceSize > dataSize - dataOffset)
+			break;
 
 		if (UNLIKELY(MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS)) {
 			SYSLOG("patcher", "failed to obtain write permissions for f/r");
@@ -730,7 +751,7 @@ bool KernelPatcher::routeMultipleInternal(size_t id, RouteRequest *requests, siz
 		if (request.to) eraseCoverageInstPrefix(request.from, 5, LongJump);
 		auto wrapper = routeFunctionInternal(request.from, request.to, request.org, kernelRoute, true, jump, kinfos[id], request.org);
 		if (request.org) {
-			if (wrapper) {
+			if (wrapper && wrapper != EINVAL) {
 				DBGLOG("patcher", "wrapped %s", request.symbol);
 			} else {
 				SYSLOG("patcher", "failed to wrap %s, err %d", request.symbol, getError());
@@ -799,13 +820,15 @@ mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t
 
 	uint8_t *tempDataPtr = reinterpret_cast<uint8_t *>(tempExecutableMemory) + tempExecutableMemoryOff;
 
-	tempExecutableMemoryOff += off + LongJump + opnum;
+	size_t newOff = tempExecutableMemoryOff + off + LongJump + opnum;
 
-	if (tempExecutableMemoryOff >= TempExecutableMemorySize) {
+	if (newOff >= TempExecutableMemorySize) {
 		MachInfo::setKernelWriting(false, kernelWriteLock);
-		SYSLOG("patcher", "not enough executable memory requested %ld have %lu", tempExecutableMemoryOff+1, TempExecutableMemorySize);
+		SYSLOG("patcher", "not enough executable memory requested %lu have %lu", newOff+1, TempExecutableMemorySize);
 		code = Error::DisasmFailure;
 	} else {
+		tempExecutableMemoryOff = newOff;
+
 		// Copy the opcodes if any
 		if (opnum > 0)
 			lilu_os_memcpy(tempDataPtr, opcodes, opnum);

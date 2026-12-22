@@ -164,7 +164,7 @@ void UserPatcher::deinit() {
 }
 
 void UserPatcher::performPagePatch(const void *data_ptr, size_t data_size) {
-	for (size_t data_off = 0; data_off < data_size; data_off += PAGE_SIZE) {
+	for (size_t data_off = 0; data_off + PAGE_SIZE <= data_size; data_off += PAGE_SIZE) {
 		size_t sz = that->lookupStorage.size();
 		size_t maybe = 0;
 		auto ptr = static_cast<const uint8_t *>(data_ptr) + data_off;
@@ -223,6 +223,9 @@ void UserPatcher::performPagePatch(const void *data_ptr, size_t data_size) {
 							DBGLOG("user", "obtained write permssions");
 
 							for (size_t i = 0; i < sz; i++) {
+								// never write past the validated data
+								if (ref->pageOffs[i] + rpatch.size > data_size - data_off)
+									continue;
 								uint8_t *patch = const_cast<uint8_t *>(ptr + ref->pageOffs[i]);
 
 								switch(rpatch.size) {
@@ -291,8 +294,10 @@ void UserPatcher::onPath(const char *path, uint32_t len) {
 						if (previous) {
 							// This is possible when execution does not happen, and thus we do not remove the patch.
 							DBGLOG("user", "found dangling user patch request");
+							// erase() clears the slot, take the pointer first
+							auto dangling = *previous;
 							PANIC_COND(!pending.erase(), "user", "failed to remove dangling user patch");
-							delete *previous;
+							delete dangling;
 						}
 
 						auto pend = new PendingUser;
@@ -493,6 +498,12 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 
 			uint8_t *currPtr = tmpBufferData + hdrSize;
 			for (uint32_t i = 0; i < machHeader->ncmds; i++) {
+				// Commands must start within sizeofcmds. The buffer has a page to spare after it,
+				// so the fixed offsets below stay inside.
+				if (static_cast<size_t>(currPtr - tmpBufferData) > newEp - sizeof(load_command)) {
+					SYSLOG("user", "load command %u exceeds image header", i);
+					return false;
+				}
 				auto cmd = reinterpret_cast<load_command *>(currPtr);
 
 				if (cmd->cmd == LC_MAIN) {
@@ -617,9 +628,11 @@ void UserPatcher::taskSetMainThreadQos(task_t task, thread_t main_thread) {
 	auto entry = that->pending.get();
 	if (entry) {
 		DBGTRACE("user", "firing hook from task_set_main_thread_qos " PRIKADDR, CASTKADDR(current_thread()));
-		that->patchBinary(that->orgGetTaskMap(task), (*entry)->path, (*entry)->pathLen);
+		// erase() clears the slot, take the pointer first
+		auto pend = *entry;
+		that->patchBinary(that->orgGetTaskMap(task), pend->path, pend->pathLen);
 		PANIC_COND(!that->pending.erase(), "user", "failed to remove pending user patch in task_set_main_thread_qos");
-		delete *entry;
+		delete pend;
 	}
 }
 
@@ -661,7 +674,10 @@ void UserPatcher::patchSharedCache(vm_map_t taskPort, uint32_t slide, cpu_type_t
 							bool comparison = !memcmp(tmp, applyChanges? patch.find : patch.replace, patch.size);
 							DBGLOG("user", "%d/%d found %X %X %X %X", applyChanges, comparison, tmp[0], tmp[1], tmp[2], tmp[3]);
 							if (comparison) {
-								r = vmProtect(taskPort, (vm_offset_t)(place & -PAGE_SIZE), PAGE_SIZE, FALSE, VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
+								// a patch may cross a page boundary
+								auto page = place & -PAGE_SIZE;
+								auto pageSize = ((place + patch.size + PAGE_SIZE - 1) & -PAGE_SIZE) - page;
+								r = vmProtect(taskPort, (vm_offset_t)page, pageSize, FALSE, VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
 								if (r == KERN_SUCCESS) {
 									DBGLOG("user", "obtained write permssions");
 
@@ -670,7 +686,10 @@ void UserPatcher::patchSharedCache(vm_map_t taskPort, uint32_t slide, cpu_type_t
 									if (r != KERN_SUCCESS)
 										SYSLOG("user", "patching %llX -> res %d", place, r);
 
-									r = vmProtect(taskPort, (vm_offset_t)(place & -PAGE_SIZE), PAGE_SIZE, FALSE, VM_PROT_READ|VM_PROT_EXECUTE);
+									// data must stay writable, code executable
+									auto prot = patch.segment >= FileSegment::SegmentsDataStart ?
+										VM_PROT_READ|VM_PROT_WRITE : VM_PROT_READ|VM_PROT_EXECUTE;
+									r = vmProtect(taskPort, (vm_offset_t)page, pageSize, FALSE, prot);
 									if (r == KERN_SUCCESS)
 										DBGLOG("user", "restored write permssions");
 									else
@@ -862,15 +881,16 @@ bool UserPatcher::loadFilesForPatching() {
 
 				DBGLOG("user", "findSectionBounds returned vmsegment %llX vmsection %llX sectionptr %p size %lu", (uint64_t)vmsegment, (uint64_t)vmsection, sectionptr, size);
 
-				if (size) {
+				if (size && patch.size && patch.size <= size) {
 					uint8_t *start = reinterpret_cast<uint8_t *>(sectionptr);
+					// the last address a match can start at
 					uint8_t *end = start + size - patch.size;
 					size_t skip = patch.skip;
 					size_t count = patch.count;
 
 					DBGLOG("user", "this patch will start from %lu entry and will replace %lu findings", skip, count);
 
-					while (start < end && count) {
+					for (; start <= end && count; start++) {
 						if (!memcmp(start, patch.find, patch.size)) {
 							DBGLOG("user", "found entry of %X %X patch", patch.find[0], patch.find[1]);
 
@@ -883,10 +903,17 @@ bool UserPatcher::loadFilesForPatching() {
 
 								DBGLOG("user", "using it off %llX pageOff %llX new %llX segOff %llX", sectOff, (uint64_t)pageOff, (uint64_t)vmpage, segOff);
 
+								// The position of the page in the file, a section may start in the middle of its first page
+								off_t fileOff = reinterpret_cast<uint8_t *>(sectionptr) - buf + static_cast<off_t>(pageOff);
+								if (fileOff < 0 || static_cast<size_t>(fileOff) >= fileSize) {
+									SYSLOG("user", "patch page of %s is outside of the file", binaryMod[i]->path);
+									continue;
+								}
+
 								// We need binary entry, i.e. the page our patch belong to
 								LookupStorage *entry = nullptr;
 								for (size_t e = 0, esz = lookupStorage.size(); e < esz && !entry; e++) {
-									if (lookupStorage[e]->pageOff == static_cast<vm_address_t>(pageOff))
+									if (lookupStorage[e]->mod == binaryMod[i] && lookupStorage[e]->fileOff == fileOff)
 										entry = lookupStorage[e];
 								}
 
@@ -901,8 +928,12 @@ bool UserPatcher::loadFilesForPatching() {
 										} else {
 											// One could find entries by flooring first ref address but that's unreasonably complicated
 											entry->pageOff = pageOff;
-											// Now copy page data
-											lilu_os_memcpy(entry->page->p, reinterpret_cast<uint8_t *>(sectionptr) + pageOff, PAGE_SIZE);
+											entry->fileOff = fileOff;
+											// Now copy page data, the rest of the last page of a file reads as zeroes
+											size_t avail = fileSize - static_cast<size_t>(fileOff);
+											if (avail > PAGE_SIZE) avail = PAGE_SIZE;
+											lilu_os_memcpy(entry->page->p, buf + fileOff, avail);
+											memset(entry->page->p + avail, 0, PAGE_SIZE - avail);
 											DBGLOG("user", "first page bytes are %X %X %X %X %X %X %X %X",
 												   entry->page->p[0], entry->page->p[1], entry->page->p[2], entry->page->p[3],
 												   entry->page->p[4], entry->page->p[5], entry->page->p[6], entry->page->p[7]);
@@ -959,7 +990,6 @@ bool UserPatcher::loadFilesForPatching() {
 								skip--;
 							}
 						}
-						start++;
 					}
 				} else {
 					SYSLOG("user", "failed to obtain a corresponding section");
@@ -1019,14 +1049,15 @@ bool UserPatcher::loadLookups() {
 				off += sizeof(uint64_t);
 			}
 		} else {
-			if (off == PAGE_SIZE) {
-				DBGLOG("user", "resetting off to 0");
-				off = 0;
-			}
-
 			if (off == lookup.offs[0]) {
 				DBGLOG("user", "matched off %X with 0th", off);
 				off += sizeof(uint64_t);
+			}
+
+			// checked after the skip, which may reach the end of the page
+			if (off >= PAGE_SIZE) {
+				DBGLOG("user", "resetting off");
+				off = lookup.offs[0] == 0 ? sizeof(uint64_t) : 0;
 			}
 
 			DBGLOG("user", "chose %X", off);
