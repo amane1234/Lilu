@@ -238,13 +238,37 @@ public:
          *  The symbol address on success, otherwise NULL.
          */
         mach_vm_address_t *address {nullptr};
-        
+
+#if defined(__i386__)
+        /**
+         *  Pointers are smaller than mach_vm_address_t in 32-bit mode
+         */
+        size_t addressSize {sizeof(mach_vm_address_t)};
+#endif
+
         /**
          *  Construct a solve request conveniently
          */
         template <typename T>
         SolveRequest(const char *s, T &addr) :
-			symbol(s), address(reinterpret_cast<mach_vm_address_t*>(&addr)) { }
+			symbol(s), address(reinterpret_cast<mach_vm_address_t*>(&addr)) {
+#if defined(__i386__)
+            addressSize = sizeof(T);
+#endif
+        }
+
+        /**
+         *  Store the solved address
+         */
+        inline void store(mach_vm_address_t value) {
+#if defined(__i386__)
+            if (addressSize == sizeof(uint32_t)) {
+                *reinterpret_cast<uint32_t *>(address) = static_cast<uint32_t>(value);
+                return;
+            }
+#endif
+            *address = value;
+        }
     };
 	
 	/**
@@ -261,16 +285,18 @@ public:
 	 *  @return false if at least one symbol cannot be solved.
 	 */
 	inline bool solveMultiple(size_t id, SolveRequest *requests, size_t num, mach_vm_address_t start, size_t size, bool crash=false, bool force=false) {
+		bool errorsFound = false;
 		for (size_t index = 0; index < num; index++) {
 			auto result = solveSymbol(id, requests[index].symbol, start, size, crash);
 			if (result) {
-				*requests[index].address = result;
+				requests[index].store(result);
 			} else {
 				clearError();
+				errorsFound = true;
 				if (!force) return false;
 			}
 		}
-		return true;
+		return !errorsFound;
 	}
 	
 	/**
@@ -479,7 +505,8 @@ public:
 		 *  Construct RouteRequest for wrapping a function
 		 *  @param s  symbol to lookup
 		 *  @param t  destination address
-		 *  @param o  trampoline storage to the original symbol
+		 *  @param o  trampoline storage to the original symbol, must be as large as mach_vm_address_t.
+		 *            Function pointers are smaller in 32-bit mode, use mach_vm_address_t with FunctionCast there.
 		 */
 		template <typename T, typename O>
 		RouteRequest(const char *s, T t, O &o) :
@@ -727,8 +754,16 @@ private:
 	/**
 	 *  Process already loaded kexts once at the start
 	 *
+	 *  @param skip  kext to leave out
 	 */
-	void processAlreadyLoadedKexts();
+	void processAlreadyLoadedKexts(kmod_info_t *skip=nullptr);
+
+	/**
+	 *  Process a kext that has just been loaded, and already loaded kexts if there still is a need
+	 *
+	 *  @param kmod  loaded kext
+	 */
+	void processLoadedKext(kmod_info_t *kmod);
 
 	/**
 	 *  Pointer to loaded kmods for kexts

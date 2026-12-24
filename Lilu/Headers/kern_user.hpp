@@ -451,6 +451,15 @@ private:
 		}
 	};
 
+	/**
+	 *  Applies the patches of one entry to a page
+	 *
+	 *  @param storage  entry with the patches
+	 *  @param ptr      page in kernel memory
+	 *  @param size     size of the data at ptr, at least PAGE_SIZE
+	 */
+	void applyPagePatches(LookupStorage &storage, const uint8_t *ptr, size_t size);
+
 	struct Lookup {
 		uint32_t offs[4] {};
 		static constexpr size_t matchNum {4};
@@ -483,9 +492,16 @@ private:
 	};
 
 	/**
-	 *  Temporary buffer for reading image data
+	 *  Temporary buffer size for reading image data
 	 */
-	uint8_t tmpBufferData[PAGE_SIZE*3] {};
+	static constexpr size_t TmpBufferSize {PAGE_SIZE*3};
+
+	/**
+	 *  Implementation of injectPayload with an allocated buffer
+	 *
+	 *  @param tmpBufferData  temporary buffer of TmpBufferSize bytes
+	 */
+	bool injectPayload(vm_map_t map, uint8_t *payload, size_t size, void *ep, uint8_t *tmpBufferData);
 
 	/**
 	 *  Kernel auth listener handle

@@ -13,6 +13,8 @@
 //!     structure, command at the very end) used to be read past the end; it stops the walk now
 //!   - a load command with cmdsize 0 used to be evaluated ncmds times (up to 4 billion); the walk ends at it
 //!   - findSectionBounds() on a header with an unknown magic used to read the header bytes as load commands; it finds nothing
+//!   - an undefined symbol without a value (a reference to another binary) used to be found with the address 0, which
+//!     became the bare slide; it is skipped now
 //!   - getAddressSlots(): a segment end below the last section's end used to wrap and win the comparison; it is skipped
 
 // `fuzzing` is set by cargo-fuzz (fuzz/): the crate then links into a std binary and uses its panic handler
@@ -79,6 +81,8 @@ const SYMTAB_COMMAND: usize = 24;
 const UUID_COMMAND: usize = 24;
 const NLIST_64: usize = 16;
 const N_STAB: u8 = 0xe0;
+const N_TYPE: u8 = 0x0e;
+const N_UNDF: u8 = 0x00;
 
 /// the header of an image is read as a buffer of this size (MachInfo::HeaderSize), a fat header must fit it
 const NCMDS_OFFSET: usize = 16;
@@ -328,6 +332,10 @@ pub unsafe extern "C" fn lilu_mach_solve_symbol(
         let n_strx = rd32(nlist, 0) as u64;
         let n_type = rd8(nlist, 4);
         if n_type & N_STAB != 0 {
+            continue;
+        }
+        // an undefined symbol is only a reference to another binary and has no address here
+        if n_type & N_TYPE == N_UNDF && rd64(nlist, 8) == 0 {
             continue;
         }
         // compare with the NUL terminated name; the string, NUL included, has to lie in the buffer

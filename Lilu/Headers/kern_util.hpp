@@ -356,9 +356,22 @@ inline bool lilu_get_interrupts_enabled() {
 
 /**
  *  Wrapper around PE_parse_boot_arg as PE_parse_boot_argn is not exported in 10.4
+ *  PE_parse_boot_arg does not know the size of the buffer, so a string argument goes through a large one.
  */
 inline bool lilu_get_boot_args(const char *arg_string, void *arg_ptr, int max_len) {
-	return PE_parse_boot_arg(arg_string, arg_ptr);
+	// The whole boot argument line is no longer than this
+	char value[1024];
+	if (max_len <= 0)
+		return false;
+	memset(value, 0, sizeof(value));
+	if (!PE_parse_boot_arg(arg_string, value))
+		return false;
+	size_t size = static_cast<size_t>(max_len) < sizeof(value) ? static_cast<size_t>(max_len) : sizeof(value);
+	// Numbers take up to 4 bytes, anything longer is a string
+	if (size > sizeof(uint32_t))
+		value[size - 1] = '\0';
+	memcpy(arg_ptr, value, size);
+	return true;
 }
 
 /**

@@ -164,99 +164,95 @@ void UserPatcher::deinit() {
 }
 
 void UserPatcher::performPagePatch(const void *data_ptr, size_t data_size) {
-	for (size_t data_off = 0; data_off + PAGE_SIZE <= data_size; data_off += PAGE_SIZE) {
-		size_t sz = that->lookupStorage.size();
-		size_t maybe = 0;
+	size_t sz = lookupStorage.size();
+
+	for (size_t data_off = 0; sz > 0 && data_off + PAGE_SIZE <= data_size; data_off += PAGE_SIZE) {
 		auto ptr = static_cast<const uint8_t *>(data_ptr) + data_off;
 
-		if (sz > 0) {
-			for (size_t i = 0; i < Lookup::matchNum && maybe != sz; i++) {
-				uint64_t value = *reinterpret_cast<const uint64_t *>(ptr + lookup.offs[i]);
+		// Several entries may have the same values, since different pages can start alike
+		size_t found = 0;
+		for (; found < sz; found++) {
+			bool maybe = true;
+			for (size_t i = 0; i < Lookup::matchNum && maybe; i++)
+				maybe = lookup.c[i][found] == *reinterpret_cast<const uint64_t *>(ptr + lookup.offs[i]);
 
-				if (i == 0) {
-					for (maybe = 0; maybe < sz; maybe++) {
-						if (lookup.c[i][maybe] == value) {
-							// We have a possible match
-							DBGLOG("user", "found a possible match for %lu of %llX", i, value);
-							break;
-						}
-					}
-				} else {
-					if (lookup.c[i][maybe] != value) {
-						// We failed
-						DBGLOG("user", "failure not matching %lu of %llX to expected %llX", i, value, lookup.c[i][maybe]);
-						maybe = sz;
-					} else {
-						DBGLOG("user", "found a possible match for %lu of %llX", i, value);
-					}
-				}
-
+			if (maybe) {
+				DBGLOG("user", "found a possible match for %lu", found);
+				if (!memcmp(lookupStorage[found]->page->p, ptr, PAGE_SIZE))
+					break;
+				DBGLOG("user", "failed to match a complete page with %lu", found);
 			}
+		}
 
-			if (maybe < sz) {
-				auto &storage = that->lookupStorage[maybe];
+		if (found == sz)
+			continue;
 
-				// That's a patch
-				if (!memcmp(storage->page->p, ptr, PAGE_SIZE)) {
-					for (size_t r = 0, rsz = storage->refs.size(); r < rsz; r++) {
-						// Apply the patches
-						auto &ref = storage->refs[r];
-						auto &rpatch = storage->mod->patches[ref->i];
-						sz = ref->pageOffs.size();
+		applyPagePatches(*lookupStorage[found], ptr, data_size - data_off);
 
-						// Skip patches that are meant to apply only to select processes.
-						if (rpatch.flags & LocalOnly) {
-							continue;
-						}
+		// The same page may belong to several entries, when a file is patched by several plugins.
+		// The page in memory is modified by now, so compare with the page we found.
+		for (size_t e = found + 1; e < sz; e++) {
+			if (lookup.c[0][e] == lookup.c[0][found] &&
+				!memcmp(lookupStorage[e]->page->p, lookupStorage[found]->page->p, PAGE_SIZE))
+				applyPagePatches(*lookupStorage[e], ptr, data_size - data_off);
+		}
+	}
+}
 
-						DBGLOG("user", "found what we are looking for %X %X %X %X %X %X %X %X", rpatch.find[0],
-								rpatch.size > 1 ? rpatch.find[1] : 0xff,
-								rpatch.size > 2 ? rpatch.find[2] : 0xff,
-								rpatch.size > 3 ? rpatch.find[3] : 0xff,
-								rpatch.size > 4 ? rpatch.find[4] : 0xff,
-								rpatch.size > 5 ? rpatch.find[5] : 0xff,
-								rpatch.size > 6 ? rpatch.find[6] : 0xff,
-								rpatch.size > 7 ? rpatch.find[7] : 0xff
-						);
+void UserPatcher::applyPagePatches(LookupStorage &storage, const uint8_t *ptr, size_t size) {
+	for (size_t r = 0, rsz = storage.refs.size(); r < rsz; r++) {
+		// Apply the patches
+		auto &ref = storage.refs[r];
+		auto &rpatch = storage.mod->patches[ref->i];
+		size_t sz = ref->pageOffs.size();
 
-						if (sz > 0 && MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
-							DBGLOG("user", "obtained write permssions");
+		// Skip patches that are meant to apply only to select processes.
+		if (rpatch.flags & LocalOnly) {
+			continue;
+		}
 
-							for (size_t i = 0; i < sz; i++) {
-								// never write past the validated data
-								if (ref->pageOffs[i] + rpatch.size > data_size - data_off)
-									continue;
-								uint8_t *patch = const_cast<uint8_t *>(ptr + ref->pageOffs[i]);
+		DBGLOG("user", "found what we are looking for %X %X %X %X %X %X %X %X", rpatch.find[0],
+				rpatch.size > 1 ? rpatch.find[1] : 0xff,
+				rpatch.size > 2 ? rpatch.find[2] : 0xff,
+				rpatch.size > 3 ? rpatch.find[3] : 0xff,
+				rpatch.size > 4 ? rpatch.find[4] : 0xff,
+				rpatch.size > 5 ? rpatch.find[5] : 0xff,
+				rpatch.size > 6 ? rpatch.find[6] : 0xff,
+				rpatch.size > 7 ? rpatch.find[7] : 0xff
+		);
 
-								switch(rpatch.size) {
-									case sizeof(uint8_t):
-										*const_cast<uint8_t *>(patch) = *rpatch.replace;
-										break;
-									case sizeof(uint16_t):
-										*reinterpret_cast<uint16_t *>(patch) = *reinterpret_cast<const uint16_t *>(rpatch.replace);
-										break;
-									case sizeof(uint32_t):
-										*reinterpret_cast<uint32_t *>(patch) = *reinterpret_cast<const uint32_t *>(rpatch.replace);
-										break;
-									case sizeof(uint64_t):
-										*reinterpret_cast<uint64_t *>(patch) = *reinterpret_cast<const uint64_t *>(rpatch.replace);
-										break;
-									default:
-										lilu_os_memcpy(patch, rpatch.replace, rpatch.size);
-								}
-							}
+		if (sz > 0 && MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+			DBGLOG("user", "obtained write permssions");
 
-							if (MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
-								DBGLOG("user", "restored write permssions");
-							}
-						} else {
-							SYSLOG("user", "failed to obtain write permssions for %lu", sz);
-						}
-					}
-				} else {
-					DBGLOG("user", "failed to match a complete page with %lu", maybe);
+			for (size_t i = 0; i < sz; i++) {
+				// never write past the validated data
+				if (ref->pageOffs[i] + rpatch.size > size)
+					continue;
+				uint8_t *patch = const_cast<uint8_t *>(ptr + ref->pageOffs[i]);
+
+				switch(rpatch.size) {
+					case sizeof(uint8_t):
+						*patch = *rpatch.replace;
+						break;
+					case sizeof(uint16_t):
+						*reinterpret_cast<uint16_t *>(patch) = *reinterpret_cast<const uint16_t *>(rpatch.replace);
+						break;
+					case sizeof(uint32_t):
+						*reinterpret_cast<uint32_t *>(patch) = *reinterpret_cast<const uint32_t *>(rpatch.replace);
+						break;
+					case sizeof(uint64_t):
+						*reinterpret_cast<uint64_t *>(patch) = *reinterpret_cast<const uint64_t *>(rpatch.replace);
+						break;
+					default:
+						lilu_os_memcpy(patch, rpatch.replace, rpatch.size);
 				}
 			}
+
+			if (MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+				DBGLOG("user", "restored write permssions");
+			}
+		} else {
+			SYSLOG("user", "failed to obtain write permssions for %lu", sz);
 		}
 	}
 }
@@ -303,7 +299,7 @@ void UserPatcher::onPath(const char *path, uint32_t len) {
 						auto pend = new PendingUser;
 						if (pend != nullptr) {
 							lilu_strlcpy(pend->path, path, MAXPATHLEN);
-							pend->pathLen = len;
+							pend->pathLen = len < MAXPATHLEN ? len : MAXPATHLEN - 1;
 							// This should not happen after we added task_set_main_thread_qos hook, which gets always called
 							// unlike proc_exec_switch_task. Increasing pending count to 32 should accomodate for most CPUs.
 							// Still do not cause a kernel panic but rather just report this.
@@ -354,7 +350,8 @@ bool UserPatcher::injectRestrict(vm_map_t taskPort) {
 
 	DBGLOG("user", "injectRestrict map min is " PRIKADDR, CASTKADDR(baseAddr));
 
-	auto &tmpHeader = *reinterpret_cast<mach_header_64 *>(tmpBufferData);
+	// Processes may be started at the same time, do not share the buffer between them
+	mach_header_64 tmpHeader {};
 	kern_return_t err = orgVmMapReadUser(taskPort, baseAddr, &tmpHeader, sizeof(mach_header_64));
 
 	if (err == KERN_SUCCESS){
@@ -433,6 +430,7 @@ bool UserPatcher::injectRestrict(vm_map_t taskPort) {
 
 		} else {
 			SYSLOG("user", "unknown header magic %X", tmpHeader.magic);
+			return false;
 		}
 	} else {
 		SYSLOG("user", "could not read target mach-o header (error %d)", err);
@@ -467,6 +465,8 @@ vm_address_t UserPatcher::injectSegment(vm_map_t taskPort, vm_address_t addr, ui
 		SYSLOG("user", "vm_protect initial %X fail %d", writeProt, ret);
 	}
 
+	// Nobody else knows about this memory
+	vm_deallocate(taskPort, addr, size);
 	return 0;
 }
 
@@ -476,17 +476,31 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 		return false;
 	}
 
+	// Processes may be started at the same time, do not share the buffer between them
+	auto tmpBufferData = Buffer::create<uint8_t>(TmpBufferSize);
+	if (!tmpBufferData) {
+		SYSLOG("user", "failed to allocate %lu bytes for the image header", TmpBufferSize);
+		return false;
+	}
+
+	bool result = injectPayload(taskPort, payload, size, ep, tmpBufferData);
+	Buffer::deleter(tmpBufferData);
+	return result;
+}
+
+bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size, void *ep, uint8_t *tmpBufferData) {
+
 	// Get task's mach-o header and determine its cpu type
 	auto baseAddr = orgGetMapMin(taskPort);
 	DBGLOG("user", "injectPayload map min is " PRIKADDR, CASTKADDR(baseAddr));
 
-	kern_return_t err = orgVmMapReadUser(taskPort, baseAddr, tmpBufferData, sizeof(tmpBufferData));
+	kern_return_t err = orgVmMapReadUser(taskPort, baseAddr, tmpBufferData, TmpBufferSize);
 	auto machHeader = reinterpret_cast<mach_header_64 *>(tmpBufferData);
 	if (err == KERN_SUCCESS){
 		if (machHeader->magic == MH_MAGIC_64 || machHeader->magic == MH_MAGIC) {
 			size_t hdrSize = machHeader->magic == MH_MAGIC ? sizeof(mach_header) : sizeof(mach_header_64);
 			uintptr_t newEp = hdrSize + machHeader->sizeofcmds;
-			if (newEp + PAGE_SIZE > sizeof(tmpBufferData)) {
+			if (machHeader->sizeofcmds > TmpBufferSize || newEp + PAGE_SIZE > TmpBufferSize) {
 				SYSLOG("user", "unpredictably large image header %lu", newEp);
 				return false;
 			}
@@ -505,6 +519,11 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 					return false;
 				}
 				auto cmd = reinterpret_cast<load_command *>(currPtr);
+				// With no progress this could take ncmds iterations, a value that the image chooses
+				if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > newEp) {
+					SYSLOG("user", "load command %u has invalid size %u", i, cmd->cmdsize);
+					return false;
+				}
 
 				if (cmd->cmd == LC_MAIN) {
 					static constexpr size_t MainOff {0x8};
@@ -550,7 +569,7 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 					*static_cast<uint32_t *>(ep) = static_cast<uint32_t>(orgEp);
 			}
 
-			vm_prot_t prots[sizeof(tmpBufferData)/PAGE_SIZE] {};
+			vm_prot_t prots[TmpBufferSize/PAGE_SIZE] {};
 
 			for (size_t i = 0; i < arrsize(prots); i++) {
 				prots[i] = getPageProtection(taskPort, baseAddr + i * PAGE_SIZE);
@@ -568,7 +587,7 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 
 			// Write new ep
 			lilu_os_memcpy(tmpBufferData + newEp, payload, size);
-			auto res = orgVmMapWriteUser(taskPort, tmpBufferData, baseAddr, sizeof(tmpBufferData));
+			auto res = orgVmMapWriteUser(taskPort, tmpBufferData, baseAddr, TmpBufferSize);
 			if (res != KERN_SUCCESS) {
 				SYSLOG("user", "failed to chage ep (%d)", res);
 				return false;
@@ -587,6 +606,7 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 
 		} else {
 			SYSLOG("user", "unknown header magic %X", machHeader->magic);
+			return false;
 		}
 	} else {
 		SYSLOG("user", "could not read target mach-o header (error %d)", err);
@@ -672,7 +692,8 @@ void UserPatcher::patchSharedCache(vm_map_t taskPort, uint32_t slide, cpu_type_t
 						auto r = orgVmMapReadUser(taskPort, place, tmp, patch.size);
 						if (!r) {
 							bool comparison = !memcmp(tmp, applyChanges? patch.find : patch.replace, patch.size);
-							DBGLOG("user", "%d/%d found %X %X %X %X", applyChanges, comparison, tmp[0], tmp[1], tmp[2], tmp[3]);
+							DBGLOG("user", "%d/%d found %X %X %X %X", applyChanges, comparison, tmp[0],
+								   patch.size > 1 ? tmp[1] : 0xff, patch.size > 2 ? tmp[2] : 0xff, patch.size > 3 ? tmp[3] : 0xff);
 							if (comparison) {
 								// a patch may cross a page boundary
 								auto page = place & -PAGE_SIZE;
@@ -717,52 +738,75 @@ void UserPatcher::patchSharedCache(vm_map_t taskPort, uint32_t slide, cpu_type_t
 	}
 }
 
+/**
+ *  Parse a line of a dyld shared cache map with a segment, e.g. "\t__TEXT 0x7FFF20000000 -> 0x7FFF20001000"
+ *
+ *  @param line     zero-terminated buffer at the start of the line
+ *  @param segment  segment name
+ *  @param start    segment start address, only updated on success
+ *  @param end      segment end address, only updated on success
+ *
+ *  @return true if the line describes this very segment
+ */
+static bool parseMapSegment(const char *line, const char *segment, vm_address_t &start, vm_address_t &end) {
+	while (*line == ' ' || *line == '\t') line++;
+
+	size_t len = strlen(segment);
+	// Segment names may have a common beginning, like __DATA and __DATA_CONST
+	if (strncmp(line, segment, len) != 0 || (line[len] != ' ' && line[len] != '\t'))
+		return false;
+
+	line += len;
+	const char *arrow = line;
+	while (*arrow && *arrow != '\n' && (arrow[0] != '-' || arrow[1] != '>')) arrow++;
+	if (*arrow != '-')
+		return false;
+
+	start = static_cast<vm_address_t>(lilu_strtou(line, nullptr, 16));
+	end = static_cast<vm_address_t>(lilu_strtou(arrow + strlen("->"), nullptr, 16));
+	return true;
+}
+
 size_t UserPatcher::mapAddresses(const char *mapBuf, MapEntry *mapEntries, size_t nentries) {
 	if (nentries == 0 || !mapBuf)
 		return 0;
 
+	// The file has a path on a line of its own followed by an indented line for each segment
 	size_t nfound = 0;
-	const char *ptr = mapBuf;
-	while (*ptr) {
-		size_t i = 1;
-		if (*ptr == '\n') {
-			MapEntry *currEntry = nullptr;
+	const char *path = nullptr;
+	size_t pathLen = 0;
+	const char *line = mapBuf;
+	while (*line) {
+		size_t len = 0;
+		while (line[len] && line[len] != '\n') len++;
 
-			for (size_t j = 0; j < nentries; j++) {
-				if (!mapEntries[j].filename)
-					continue;
-				if (!strncmp(&ptr[i], mapEntries[j].filename, mapEntries[j].length)) {
-					currEntry = &mapEntries[j];
-					i += mapEntries[j].length;
-					break;
-				}
-			}
-
-			if (currEntry) {
-				const char *text = strstr(&ptr[i], "__TEXT", strlen("__TEXT"));
-				if (text) {
-					i += strlen("__TEXT");
-					const char *arrow = strstr(&ptr[i], "->", strlen("->"));
-					if (arrow) {
-						currEntry->startTEXT = lilu_strtou(text + strlen("__TEXT") + 1, nullptr, 16);
-						currEntry->endTEXT = lilu_strtou(arrow + strlen("->") + 1, nullptr, 16);
-
-						const char *data = strstr(&ptr[i], "__DATA", strlen("__DATA"));
-						if (data) {
-							i += strlen("__DATA");
-							arrow = strstr(&ptr[i], "->", strlen("->"));
-							if (arrow) {
-								currEntry->startDATA = lilu_strtou(data + strlen("__DATA") + 1, nullptr, 16);
-								currEntry->endDATA = lilu_strtou(arrow + strlen("->") + 1, nullptr, 16);
-							}
-						}
-
-						nfound++;
+		if (*line != ' ' && *line != '\t') {
+			path = line;
+			pathLen = len;
+			if (pathLen > 0 && path[pathLen - 1] == '\r') pathLen--;
+		} else if (path) {
+			vm_address_t start = 0, end = 0;
+			bool isText = parseMapSegment(line, "__TEXT", start, end);
+			if (isText || parseMapSegment(line, "__DATA", start, end)) {
+				// The same file may be requested more than once
+				for (size_t i = 0; i < nentries; i++) {
+					auto &entry = mapEntries[i];
+					if (!entry.filename || entry.length != pathLen || strncmp(path, entry.filename, pathLen) != 0)
+						continue;
+					if (isText) {
+						if (entry.startTEXT == 0 && entry.endTEXT == 0) nfound++;
+						entry.startTEXT = start;
+						entry.endTEXT = end;
+					} else {
+						entry.startDATA = start;
+						entry.endDATA = end;
 					}
 				}
 			}
 		}
-		ptr += i;
+
+		line += len;
+		if (*line) line++;
 	}
 
 	return nfound;
@@ -1010,15 +1054,18 @@ bool UserPatcher::loadLookups() {
 
 		DBGLOG("user", "loading lookup %lu current off is %X", i, off);
 
-		auto obtainValues = [&lookupCurr, &off, this]() {
+		auto obtainValues = [&lookupCurr, &off, this]() -> bool {
 			for (size_t p = 0; p < lookupStorage.size(); p++) {
 				uint64_t val = *reinterpret_cast<uint64_t *>(lookupStorage[p]->page->p + off);
 				if (p >= lookupCurr.size()) {
-					lookupCurr.push_back<2>(val);
+					// performPagePatch needs a value for every page
+					if (!lookupCurr.push_back<2>(val))
+						return false;
 				} else {
 					lookupCurr[p] = val;
 				}
 			}
+			return true;
 		};
 
 		auto hasSameValues = [&lookupCurr]() {
@@ -1038,7 +1085,8 @@ bool UserPatcher::loadLookups() {
 			// Find non matching off
 			while (off < PAGE_SIZE) {
 				// Obtain values
-				obtainValues();
+				if (!obtainValues())
+					return false;
 
 				if (!hasSameValues()) {
 					DBGLOG("user", "successful finding at %X", off);
@@ -1047,6 +1095,14 @@ bool UserPatcher::loadLookups() {
 				}
 
 				off += sizeof(uint64_t);
+			}
+
+			// There is no such offset when some pages are the same, use the first one and its values
+			if (off >= PAGE_SIZE) {
+				DBGLOG("user", "no offset distinguishes all the pages");
+				off = lookup.offs[i] = 0;
+				if (!obtainValues())
+					return false;
 			}
 		} else {
 			if (off == lookup.offs[0]) {
@@ -1062,7 +1118,8 @@ bool UserPatcher::loadLookups() {
 
 			DBGLOG("user", "chose %X", off);
 
-			obtainValues();
+			if (!obtainValues())
+				return false;
 			lookup.offs[i] = off;
 
 			off += sizeof(uint64_t);
@@ -1211,16 +1268,12 @@ bool UserPatcher::matchSharedCachePath(const char *path) {
 	if (BaseDeviceInfo::get().cpuHasAvx2 && path[0] == 'h')
 		path++;
 
-	// Skip suffix matching on macOS 12 and newer
-	if (getKernelVersion() >= KernelVersion::Monterey) {
-		if (path[0] == '.')
-			path += 1;
-		if (getKernelVersion() >= KernelVersion::Ventura && path[0] == '0')
-			path += 1;
-		if (path[0] >= '1' && path[0] <= '9')
+	// Skip subcache number on macOS 12 (.1) and newer (.01), there may be 10 or more of them
+	if (getKernelVersion() >= KernelVersion::Monterey && path[0] == '.' && path[1] >= '0' && path[1] <= '9') {
+		path += 1;
+		while (path[0] >= '0' && path[0] <= '9')
 			path += 1;
 	}
-		
 
 	return path[0] == '\0';
 }

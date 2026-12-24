@@ -59,6 +59,7 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
 
     if ((c & 0xf0) == 0x40) {
         hs->flags |= F_PREFIX_REX;
+        hs->rex = c;
         if ((hs->rex_w = (c & 0xf) >> 3) && (*p & 0xf8) == 0xb8)
             op64++;
         hs->rex_r = (c & 7) >> 2;
@@ -74,11 +75,10 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         hs->opcode2 = c = *p++;
         ht += DELTA_OPCODES;
     } else if (c >= 0xa0 && c <= 0xa3) {
-        op64++;
-        if (pref & PRE_67)
-            pref |= PRE_66;
-        else
-            pref &= ~PRE_66;
+        /* The address is 8 bytes long, or 4 with an address size prefix. 66 does not change it. */
+        if (!(pref & PRE_67))
+            op64++;
+        pref &= ~PRE_66;
     }
 
     opcode = c;
@@ -100,14 +100,25 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         x = (uint8_t)(t >> 8);
     }
 
-    /* F3 0F B8 is POPCNT r, r/m: it takes a ModRM byte. The table only knows 0F B8 as JMPE, which has
-     * none, so without this the ModRM, SIB and displacement were left out of the length. */
-    if (hs->opcode2 == 0xb8 && (pref & PRE_F3))
-        cflags = C_MODRM;
+    /* The table lacks a few two-byte opcodes that take a ModRM byte. Without it the ModRM, SIB and
+     * displacement are left out of the length. */
+    if (hs->opcode2) {
+        /* F3 0F B8 is POPCNT r, r/m, the table only knows 0F B8 as JMPE. */
+        if (opcode == 0xb8 && (pref & PRE_F3))
+            cflags = C_MODRM;
+        /* 0F 78 is VMREAD, 0F 79 is VMWRITE. With 66 or F2 they are EXTRQ and INSERTQ,
+         * and the 0F 78 forms have two more immediate bytes. */
+        else if (opcode == 0x78)
+            cflags = (pref & (PRE_66 | PRE_F2)) ? C_MODRM | C_IMM16 : C_MODRM;
+        else if (opcode == 0x79)
+            cflags = C_MODRM;
+    }
 
     if (hs->opcode2) {
         ht = hde64_table + DELTA_PREFIXES;
-        if (ht[ht[opcode / 4] + (opcode % 4)] & pref)
+        /* F3 0F BC and F3 0F BD are TZCNT and LZCNT, not a misplaced prefix. */
+        if ((ht[ht[opcode / 4] + (opcode % 4)] & pref) &&
+            !((opcode == 0xbc || opcode == 0xbd) && (pref & PRE_F3)))
             hs->flags |= F_ERROR | F_ERROR_OPCODE;
     }
 
@@ -229,7 +240,8 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
       no_error_operand:
 
         c = *p++;
-        if (m_reg <= 1) {
+        /* only the one-byte F6 and F7 have an immediate, 0F F6 and 0F F7 do not */
+        if (!hs->opcode2 && m_reg <= 1) {
             if (opcode == 0xf6)
                 cflags |= C_IMM8;
             else if (opcode == 0xf7)
@@ -237,21 +249,16 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         }
 
         switch (m_mod) {
+            /* 67 selects 32-bit addressing in 64-bit mode, the displacement size stays the same */
             case 0:
-                if (pref & PRE_67) {
-                    if (m_rm == 6)
-                        disp_size = 2;
-                } else
-                    if (m_rm == 5)
-                        disp_size = 4;
+                if (m_rm == 5)
+                    disp_size = 4;
                 break;
             case 1:
                 disp_size = 1;
                 break;
             case 2:
-                disp_size = 2;
-                if (!(pref & PRE_67))
-                    disp_size <<= 1;
+                disp_size = 4;
         }
 
         if (m_mod != 3 && m_rm == 4) {
@@ -296,7 +303,8 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
             hs->flags |= F_IMM64;
             hs->imm.imm64 = *(uint64_t *)p;
             p += 8;
-        } else if (!(pref & PRE_66)) {
+        } else if (!(pref & PRE_66) || hs->rex_w) {
+            /* REX.W takes precedence over 66 */
             hs->flags |= F_IMM32;
             hs->imm.imm32 = *(uint32_t *)p;
             p += 4;

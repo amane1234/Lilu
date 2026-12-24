@@ -38,6 +38,14 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 
+/**
+ *  Check that size bytes at ptr do not go past end. Unlike a comparison of ptr + size, this cannot overflow.
+ */
+static inline bool fitsBuffer(const void *ptr, uint64_t size, const uint8_t *end) {
+	auto p = static_cast<const uint8_t *>(ptr);
+	return p <= end && size <= static_cast<uint64_t>(end - p);
+}
+
 kern_return_t MachInfo::init(const char * const paths[], size_t num, MachInfo *prelink, bool fsfallback) {
 	kern_return_t error = KERN_FAILURE;
 
@@ -48,7 +56,7 @@ kern_return_t MachInfo::init(const char * const paths[], size_t num, MachInfo *p
 
 	// Use in-memory init on modern operating systems when launched in KC mode.
 	error = initFromMemory();
-	if (kernel_collection && strstr(paths[0], ".kext") != NULL)
+	if (kernel_collection && (num == 0 || strstr(paths[0], ".kext") != NULL))
 		return error;
 
 #if defined (__x86_64__)
@@ -113,6 +121,8 @@ kern_return_t MachInfo::initFromPrelinked(MachInfo *prelink) {
 	// Attempt to get linkedit from prelink
 	if (prelink && objectId) {
 		bool missing = false;
+		// the filesystem lookup may have left its decompressed image
+		if (file_buf) Buffer::deleter(file_buf);
 		file_buf = prelink->findImage(objectId, file_buf_size, prelink_vmaddr, missing);
 
 		if (file_buf && file_buf_size >= HeaderSize) {
@@ -156,6 +166,11 @@ kern_return_t MachInfo::initFromFileSystem(const char * const paths[], size_t nu
 
 	vnode_t vnode = NULLVP;
 	vfs_context_t ctxt = vfs_context_create(nullptr);
+	if (!ctxt) {
+		SYSLOG("mach", "can't allocate vfs context.");
+		Buffer::deleter(machHeader);
+		return error;
+	}
 	bool found = false;
 	// Starting with 10.10 macOS supports kcsuffix that may be appended to processes, kernels, and kexts
 	char suffix[32] {};
@@ -272,7 +287,9 @@ mach_vm_address_t MachInfo::findKernelBase() {
 
 			for (uint32_t i = 0; i < mh->ncmds; i++) {
 				auto loadCmd = reinterpret_cast<load_command *>(addr);
-				if (!isAligned(loadCmd) || addr + sizeof(load_command) > endaddr || addr + loadCmd->cmdsize > endaddr) {
+				// a small command size makes no sense, and with 0 this could take ncmds iterations
+				if (!isAligned(loadCmd) || !fitsBuffer(addr, sizeof(load_command), endaddr) ||
+					loadCmd->cmdsize < sizeof(load_command) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr)) {
 					break;
 				}
 
@@ -394,14 +411,21 @@ mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 	auto strlist = reinterpret_cast<char *>(sym_buf + (stringtable_fileoff - sym_fileoff));
 	auto endaddr = sym_buf + sym_size;
 
-	if (reinterpret_cast<uint8_t *>(nlist) >= sym_buf && reinterpret_cast<uint8_t *>(strlist) >= sym_buf) {
+	if (symboltable_fileoff >= sym_fileoff && stringtable_fileoff >= sym_fileoff &&
+		symboltable_fileoff - sym_fileoff <= sym_size && stringtable_fileoff - sym_fileoff <= sym_size) {
 		auto symlen = strlen(symbol) + 1;
 		for (uint32_t i = 0; i < symboltable_nr_symbols; i++, nlist++) {
-			if (reinterpret_cast<uint8_t *>(nlist+1) <= endaddr) {
+			if (fitsBuffer(nlist, sizeof(*nlist), endaddr)) {
+				// an undefined symbol is only a reference to another binary and has no address here
+				if ((nlist->n_type & N_STAB) != 0 || ((nlist->n_type & N_TYPE) == N_UNDF && nlist->n_value == 0))
+					continue;
+				// the string has to be in the buffer with its terminator
+				if (!fitsBuffer(strlist, static_cast<uint64_t>(nlist->n_un.n_strx) + symlen, endaddr))
+					continue;
 				// get the pointer to the symbol entry and extract its symbol string
-				auto symbolStr = reinterpret_cast<char *>(strlist + nlist->n_un.n_strx);
+				auto symbolStr = strlist + nlist->n_un.n_strx;
 				// find if symbol matches
-				if (reinterpret_cast<uint8_t *>(symbolStr + symlen) <= endaddr && (nlist->n_type & N_STAB) == 0 && !strncmp(symbol, symbolStr, symlen)) {
+				if (!strncmp(symbol, symbolStr, symlen)) {
 					DBGLOG("mach", "found symbol %s at 0x%llx (non-aslr 0x%llx), type %x, sect %x, desc %x", symbol, nlist->n_value + kaslr_slide,
 						   (uint64_t)nlist->n_value, nlist->n_type, nlist->n_sect, nlist->n_desc);
 					// the symbol values are without kernel ASLR so we need to add it
@@ -476,7 +500,9 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 			}
 #ifdef LILU_COMPRESSION_SUPPORT
 			case Compression::Magic: { // comp
-				if (allow_decompress) {
+				if (file_buf) {
+					SYSLOG("mach", "compressed image found inside of a compressed image");
+				} else if (allow_decompress) {
 					auto header = reinterpret_cast<Compression::Header *>(buffer);
 					auto compressedBuf = Buffer::create<uint8_t>(OSSwapInt32(header->compressed));
 					if (!compressedBuf) {
@@ -491,7 +517,6 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 						DBGLOG("mach", "decompressing %u bytes (estimated %u bytes) with %X compression mode", comp, dec, header->compression);
 
 						if (dec >= HeaderSize) {
-							if (file_buf) Buffer::deleter(file_buf);
 							file_buf = Compression::decompress(header->compression, dec, compressedBuf, comp);
 							// Try again
 							if (file_buf) {
@@ -627,6 +652,9 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 			}
 		}
 		return;
+	} else {
+		SYSLOG("mach", "unknown header magic %X for section lookup", header->magic);
+		return;
 	}
 
 	uint8_t *endaddr = static_cast<uint8_t *>(ptr) + sourceSize;
@@ -637,7 +665,9 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 			return;
 		}
 
-		if (reinterpret_cast<uint8_t *>(cmd) + sizeof(load_command) > endaddr || reinterpret_cast<uint8_t *>(cmd) + cmd->cmdsize > endaddr) {
+		if (!fitsBuffer(cmd, sizeof(load_command), endaddr) || !fitsBuffer(cmd, cmd->cmdsize, endaddr) ||
+			(cmd->cmd == LC_SEGMENT && !fitsBuffer(cmd, sizeof(segment_command), endaddr)) ||
+			(cmd->cmd == LC_SEGMENT_64 && !fitsBuffer(cmd, sizeof(segment_command_64), endaddr))) {
 			SYSLOG("mach", "header command %u exceeds header size for section lookup", no);
 			return;
 		}
@@ -648,7 +678,7 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 				auto sect = reinterpret_cast<section *>(cmd);
 				reinterpret_cast<uintptr_t &>(sect) += sizeof(*scmd);
 
-				if (reinterpret_cast<uint8_t *>(sect) + sizeof(*sect) * static_cast<uint64_t>(scmd->nsects) > endaddr) {
+				if (!fitsBuffer(sect, sizeof(*sect) * static_cast<uint64_t>(scmd->nsects), endaddr)) {
 					SYSLOG("mach", "sections in segment %u exceed header size for section lookup", no);
 					return;
 				}
@@ -656,7 +686,7 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 				for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
 					if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
 						auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-						if (sptr + sect->size > endaddr) {
+						if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
 							SYSLOG("mach", "found section %s size %u in segment %u is invalid", sectionName, sect->size, sno);
 							return;
 						}
@@ -677,7 +707,7 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 				auto sect = reinterpret_cast<section_64 *>(cmd);
 				reinterpret_cast<uintptr_t &>(sect) += sizeof(*scmd);
 
-				if (reinterpret_cast<uint8_t *>(sect) + sizeof(*sect) * static_cast<uint64_t>(scmd->nsects) > endaddr) {
+				if (!fitsBuffer(sect, sizeof(*sect) * static_cast<uint64_t>(scmd->nsects), endaddr)) {
 					SYSLOG("mach", "sections in segment %u exceed header size for section lookup", no);
 					return;
 				}
@@ -685,7 +715,7 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 				for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
 					if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
 						auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-						if (sptr + sect->size > endaddr) {
+						if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
 							SYSLOG("mach", "found section %s size %llu in segment %u is invalid", sectionName, sect->size, sno);
 							return;
 						}
@@ -702,6 +732,8 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 			}
 		}
 
+		// the same command again would give the same answer
+		if (cmd->cmdsize == 0) return;
 		reinterpret_cast<uintptr_t &>(cmd) += cmd->cmdsize;
 	}
 }
@@ -761,7 +793,9 @@ void MachInfo::processMachHeader(void *header) {
 			return;
 		}
 
-		if (addr + sizeof(load_command) > endaddr || addr + loadCmd->cmdsize > endaddr) {
+		if (!fitsBuffer(addr, sizeof(load_command), endaddr) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr) ||
+			(loadCmd->cmd == SegmentTypeNative && !fitsBuffer(addr, sizeof(segment_command_native), endaddr)) ||
+			(loadCmd->cmd == LC_SYMTAB && !fitsBuffer(addr, sizeof(symtab_command), endaddr))) {
 			SYSLOG("mach", "header command %u of info %s exceeds header size", i, safeString(objectId));
 			return;
 		}
@@ -787,6 +821,8 @@ void MachInfo::processMachHeader(void *header) {
 			stringtable_fileoff = symtab_cmd->stroff;
 			stringtable_size = symtab_cmd->strsize;
 		}
+		// the same command again would change nothing
+		if (loadCmd->cmdsize == 0) break;
 		addr += loadCmd->cmdsize;
 	}
 	
@@ -845,12 +881,10 @@ uint8_t *MachInfo::findImage(const char *identifier, uint32_t &imageSize, mach_v
 	updatePrelinkInfo();
 
 	if (prelink_dict) {
-		static OSArray *imageArr = nullptr;
-		static uint32_t imageNum = 0;
-
-		if (!imageArr) imageArr = OSDynamicCast(OSArray, prelink_dict->getObject("_PrelinkInfoDictionary"));
+		// The array belongs to prelink_dict and is gone with it, so it cannot be cached
+		auto imageArr = OSDynamicCast(OSArray, prelink_dict->getObject("_PrelinkInfoDictionary"));
 		if (imageArr) {
-			if (!imageNum) imageNum = imageArr->getCount();
+			uint32_t imageNum = imageArr->getCount();
 
 			for (uint32_t i = 0; i < imageNum; i++) {
 				auto image = OSDynamicCast(OSDictionary, imageArr->getObject(i));
@@ -947,7 +981,7 @@ kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 
 		   CASTKADDR(address_slots), CASTKADDR(address_slots_end),
 		   CASTKADDR(last_slot_start), CASTKADDR(last_slot_end));
 	
-	if (last_slot_start > segment->vmaddr &&
+	if (last_slot_start > segment->vmaddr && last_slot_end > last_slot_start &&
 		(last_slot_end - last_slot_start) > (address_slots_end - address_slots)) {
 		address_slots = last_slot_start;
 		address_slots_end = last_slot_end;
@@ -1076,6 +1110,8 @@ kern_return_t MachInfo::getRunningAddresses(mach_vm_address_t slide, size_t size
 		running_mh = nullptr;
 		running_text_addr = 0;
 		memory_size = 0;
+		// the free space in the previous load may belong to something else now
+		address_slots = address_slots_end = 0;
 		// symbols of a kext in a kernel collection point into the previous load, look them up again
 		if (sym_buf_ro) {
 			sym_buf = nullptr;
@@ -1110,7 +1146,7 @@ kern_return_t MachInfo::getRunningAddresses(mach_vm_address_t slide, size_t size
 				return KERN_FAILURE;
 			}
 
-			if (addr + sizeof(load_command) > endaddr || addr + loadCmd->cmdsize > endaddr) {
+			if (!fitsBuffer(addr, sizeof(load_command), endaddr) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr)) {
 				SYSLOG("mach", "running command %u of info %s exceeds header size", i, safeString(objectId));
 				return KERN_FAILURE;
 			}
@@ -1208,7 +1244,8 @@ uint64_t *MachInfo::getUUID(void *header) {
 			return nullptr;
 		}
 
-		if (addr + sizeof(load_command) > endaddr || addr + loadCmd->cmdsize > endaddr) {
+		if (!fitsBuffer(addr, sizeof(load_command), endaddr) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr) ||
+			(loadCmd->cmd == LC_UUID && !fitsBuffer(addr, sizeof(uuid_command), endaddr))) {
 			SYSLOG("mach", "uuid command %u of info %s exceeds header size", i, safeString(objectId));
 			return nullptr;
 		}
@@ -1216,6 +1253,7 @@ uint64_t *MachInfo::getUUID(void *header) {
 		if (loadCmd->cmd == LC_UUID)
 			return reinterpret_cast<uint64_t *>(reinterpret_cast<uuid_command *>(loadCmd)->uuid);
 
+		if (loadCmd->cmdsize == 0) break;
 		addr += loadCmd->cmdsize;
 	}
 

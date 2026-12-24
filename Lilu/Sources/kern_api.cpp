@@ -194,7 +194,7 @@ LiluAPI::Error LiluAPI::onProcLoad(UserPatcher::ProcInfo *infos, size_t num, Use
 	}
 
 	// Filter disabled processes right away and store the rest
-	for (size_t i = 0; i < num; i++) {
+	for (size_t i = 0; infos && i < num; i++) {
 		if (infos[i].section != UserPatcher::ProcInfo::SectionDisabled &&
 			!storedProcs.push_back<2>(&infos[i])) {
 			SYSLOG("api", "failed to store ProcInfo");
@@ -203,7 +203,7 @@ LiluAPI::Error LiluAPI::onProcLoad(UserPatcher::ProcInfo *infos, size_t num, Use
 	}
 
 	// Store all the binary mods
-	for (size_t i = 0; i < modnum; i++) {
+	for (size_t i = 0; mods && i < modnum; i++) {
 		if (!storedBinaryMods.push_back<2>(&mods[i])) {
 			SYSLOG("api", "failed to store BinaryModInfo");
 			return Error::MemoryError;
@@ -266,6 +266,8 @@ void LiluAPI::processPatcherLoadCallbacks(KernelPatcher &patcher) {
 				continue;
 			}
 
+			// An error left by a plugin callback must not be taken for a failure to load this kext
+			patcher.clearError();
 			patcher.loadKinfo(&stored->first[j]);
 			auto error = patcher.getError();
 			if (error != KernelPatcher::Error::NoError) {
@@ -369,7 +371,7 @@ void LiluAPI::processBinaryLoadCallbacks(UserPatcher &patcher, vm_map_t map, con
 
 OSObject *LiluAPI::copyClientEntitlement(task_t task, const char *entitlement) {
 	if (lilu.orgCopyClientEntitlement) {
-		auto obj = lilu.orgCopyClientEntitlement(task, entitlement);
+		auto obj = FunctionCast(copyClientEntitlement, lilu.orgCopyClientEntitlement)(task, entitlement);
 		auto &callbacks = lilu.entitlementRequestedCallbacks;
 		for (size_t i = 0, sz = callbacks.size(); i < sz; i++)
 			callbacks[i]->first(callbacks[i]->second, task, entitlement, obj);

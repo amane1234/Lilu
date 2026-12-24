@@ -4,8 +4,11 @@
 // requires the Rust port (kern_mach_core.h) to give the same results.
 //
 // The code is the original on purpose, including what it does wrong: it reads past the end of the buffer in a
-// few malformed cases, treats the bytes of a header with an unknown magic as load commands, and loops ncmds
-// times on a load command of size 0. MachDiff.cpp tells these cases from real differences.
+// few malformed cases, and treats the bytes of a header with an unknown magic as load commands. MachDiff.cpp tells
+// these cases from real differences. Two things are changed, since the tests cannot run with them:
+//   - a load command of size 0 ends the walk. The original read it again ncmds times, up to 4 billion, for the
+//     same result.
+//   - the end of a section is compared as a size. The original added the size to a pointer, which overflows.
 
 #ifndef MACH_REFERENCE_HPP
 #define MACH_REFERENCE_HPP
@@ -127,6 +130,7 @@ struct Ref {
                 stringtable_fileoff = symtab_cmd->stroff;
                 stringtable_size = symtab_cmd->strsize;
             }
+            if (loadCmd->cmdsize == 0) break;
             addr += loadCmd->cmdsize;
         }
     }
@@ -193,6 +197,7 @@ static uint64_t *getUUID(void *header) {
         if (loadCmd->cmd == LC_UUID)
             return reinterpret_cast<uint64_t *>(reinterpret_cast<uuid_command *>(loadCmd)->uuid);
 
+        if (loadCmd->cmdsize == 0) break;
         addr += loadCmd->cmdsize;
     }
 
@@ -278,7 +283,7 @@ static void findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegm
                 for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
                     if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
                         auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-                        if (sptr + sect->size > endaddr) {
+                        if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
                             return;
                         }
                         vmsegment = scmd->vmaddr;
@@ -304,7 +309,7 @@ static void findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegm
                 for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
                     if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
                         auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-                        if (sptr + sect->size > endaddr) {
+                        if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
                             return;
                         }
                         vmsegment = (vm_address_t)scmd->vmaddr;
@@ -319,6 +324,7 @@ static void findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegm
             }
         }
 
+        if (cmd->cmdsize == 0) return;
         reinterpret_cast<uintptr_t &>(cmd) += cmd->cmdsize;
     }
 }

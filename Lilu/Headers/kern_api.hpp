@@ -362,11 +362,6 @@ private:
 	evector<UserPatcher::BinaryModInfo *> storedBinaryMods;
 
 	/**
-	 *  Copy client entitlement type (see IOUserClient)
-	 */
-	using t_copyClientEntitlement = OSObject *(*)(task_t, const char *);
-
-	/**
 	 *  Hooked entitlement copying method
 	 */
 	static OSObject *copyClientEntitlement(task_t task, const char *entitlement);
@@ -374,7 +369,7 @@ private:
 	/**
 	 *  Trampoline for original entitlement copying method
 	 */
-	t_copyClientEntitlement orgCopyClientEntitlement {nullptr};
+	mach_vm_address_t orgCopyClientEntitlement {};
 };
 
 EXPORT extern LiluAPI lilu;

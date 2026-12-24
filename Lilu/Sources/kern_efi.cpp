@@ -117,6 +117,9 @@ static kern_return_t performEfiCall64(uint64_t func, pal_efi_registers *efi_reg,
 
 void EfiRuntimeServices::setRuntimeServices() {
 #if defined(__i386__)
+	if (!gPEEFISystemTable)
+		return;
+
 	if (is32BitEFI) {
 		auto efiSystemTable = static_cast<EFI_SYSTEM_TABLE_32 *>(gPEEFISystemTable);
 		efiRuntimeServices = reinterpret_cast<EFI_RUNTIME_SERVICES_32 *>(efiSystemTable->RuntimeServices);
@@ -144,8 +147,10 @@ void EfiRuntimeServices::activate() {
 			if (!checkKernelArgument("-legacy")) {
 #endif
 				services = new EfiRuntimeServices;
-				services->is32BitEFI = false;
-				services->setRuntimeServices();
+				if (services) {
+					services->is32BitEFI = false;
+					services->setRuntimeServices();
+				}
 #if defined(__i386__)
 			} else {
 				SYSLOG("efi", "EFI64 not supported due to -legacy");
@@ -153,14 +158,22 @@ void EfiRuntimeServices::activate() {
 			
 		} else if (abi && abi->isEqualTo("EFI32", sizeof("EFI32"))) {
 			services = new EfiRuntimeServices;
-			services->is32BitEFI = true;
-			services->setRuntimeServices();
+			if (services) {
+				services->is32BitEFI = true;
+				services->setRuntimeServices();
+			}
 #endif
 			
 		} else {
 			SYSLOG("efi", "invalid or unsupported firmware abi");
 		}
 		efi->release();
+
+		if (services && !services->efiRuntimeServices) {
+			SYSLOG("efi", "missing efi runtime services");
+			delete services;
+			services = nullptr;
+		}
 
 		if (services) {
 			services->accessLock = IOLockAlloc();
@@ -202,6 +215,14 @@ void EfiRuntimeServices::resetSystem(EFI_RESET_TYPE type) {
 	regs.rcx = type;
 	regs.rdx = EFI_SUCCESS;
 	uint8_t stack[48] {};
+#if defined(__i386__)
+	// 32-bit EFI takes all the arguments from the stack
+	if (is32BitEFI) {
+		auto args = reinterpret_cast<uint32_t *>(stack);
+		args[0] = type;
+		args[1] = EFI_SUCCESS;
+	}
+#endif
 
 	uint64_t status = EFI_SUCCESS;
 	auto code =
@@ -231,6 +252,17 @@ uint64_t EfiRuntimeServices::getVariable(const char16_t *name, const EFI_GUID *g
 	regs.r8  = reinterpret_cast<uint64_t>(attr);
 	regs.r9  = reinterpret_cast<uint64_t>(size);
 	uint64_t stack[6] {0, 0, 0, 0, reinterpret_cast<uint64_t>(data), 0};
+#if defined(__i386__)
+	// 32-bit EFI takes all the arguments from the stack
+	if (is32BitEFI) {
+		auto args = reinterpret_cast<uint32_t *>(stack);
+		args[0] = reinterpret_cast<uint32_t>(name);
+		args[1] = reinterpret_cast<uint32_t>(guid);
+		args[2] = reinterpret_cast<uint32_t>(attr);
+		args[3] = reinterpret_cast<uint32_t>(size);
+		args[4] = reinterpret_cast<uint32_t>(data);
+	}
+#endif
 
 	uint64_t status = EFI_SUCCESS;
 	auto code =
@@ -240,10 +272,13 @@ uint64_t EfiRuntimeServices::getVariable(const char16_t *name, const EFI_GUID *g
 #endif
 		performEfiCall64(function, &regs, stack, sizeof(stack), &status);
 
-	if (code == KERN_SUCCESS)
+	if (code == KERN_SUCCESS) {
 		DBGLOG("efi", "successful %s call GetVariable with response %08llX", is32BitEFI ? "efi32" : "efi64", status);
-	else
+	} else {
 		DBGLOG("efi", "%s call GetVariable failure %d", is32BitEFI ? "efi32" : "efi64", code);
+		// Nothing was called, this must not look like a success
+		status = EFI_ERROR64(EFI_UNSUPPORTED);
+	}
 
 	return status;
 }
@@ -262,6 +297,17 @@ uint64_t EfiRuntimeServices::setVariable(const char16_t *name, const EFI_GUID *g
 	regs.r8  = attr;
 	regs.r9  = size;
 	uint64_t stack[6] {0, 0, 0, 0, reinterpret_cast<uint64_t>(data), 0};
+#if defined(__i386__)
+	// 32-bit EFI takes all the arguments from the stack
+	if (is32BitEFI) {
+		auto args = reinterpret_cast<uint32_t *>(stack);
+		args[0] = reinterpret_cast<uint32_t>(name);
+		args[1] = reinterpret_cast<uint32_t>(guid);
+		args[2] = attr;
+		args[3] = static_cast<uint32_t>(size);
+		args[4] = reinterpret_cast<uint32_t>(data);
+	}
+#endif
 
 	uint64_t status = EFI_SUCCESS;
 	auto code =
@@ -271,10 +317,13 @@ uint64_t EfiRuntimeServices::setVariable(const char16_t *name, const EFI_GUID *g
 #endif
 		performEfiCall64(function, &regs, stack, sizeof(stack), &status);
 
-	if (code == KERN_SUCCESS)
+	if (code == KERN_SUCCESS) {
 		DBGLOG("efi", "successful %s call SetVariable with response %08llX", is32BitEFI ? "efi32" : "efi64", status);
-	else
+	} else {
 		DBGLOG("efi", "%s call SetVariable failure %d", is32BitEFI ? "efi32" : "efi64", code);
+		// Nothing was called, this must not look like a success
+		status = EFI_ERROR64(EFI_UNSUPPORTED);
+	}
 
 	return status;
 }

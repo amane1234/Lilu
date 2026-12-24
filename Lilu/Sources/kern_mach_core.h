@@ -55,7 +55,8 @@ bool lilu_mach_process_header(const uint8_t* header, size_t header_size, lilu_ma
 const uint8_t* lilu_mach_find_uuid(const uint8_t* header, size_t header_size);
 
 /* The symbol with the given name in the symbol buffer (a copy of __LINKEDIT that starts at file offset
- * sym_fileoff and is sym_size bytes long): its n_value, without any slide. false when not found. */
+ * sym_fileoff and is sym_size bytes long): its n_value, without any slide. false when not found. Undefined
+ * symbols without a value are only references to other binaries and are not found. */
 bool lilu_mach_solve_symbol(const uint8_t* sym_buf, size_t sym_size, uint64_t sym_fileoff, uint32_t symtab_fileoff,
                             uint32_t nr_symbols, uint32_t strtab_fileoff, const char* symbol, uint64_t* value);
 

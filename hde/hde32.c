@@ -84,9 +84,25 @@ unsigned int hde32_disasm(const void *code, hde32s *hs)
         x = (uint8_t)(t >> 8);
     }
 
+    /* The table lacks a few two-byte opcodes that take a ModRM byte. Without it the ModRM, SIB and
+     * displacement are left out of the length. */
+    if (hs->opcode2) {
+        /* F3 0F B8 is POPCNT r, r/m, the table only knows 0F B8 as JMPE. */
+        if (opcode == 0xb8 && (pref & PRE_F3))
+            cflags = C_MODRM;
+        /* 0F 78 is VMREAD, 0F 79 is VMWRITE. With 66 or F2 they are EXTRQ and INSERTQ,
+         * and the 0F 78 forms have two more immediate bytes. */
+        else if (opcode == 0x78)
+            cflags = (pref & (PRE_66 | PRE_F2)) ? C_MODRM | C_IMM16 : C_MODRM;
+        else if (opcode == 0x79)
+            cflags = C_MODRM;
+    }
+
     if (hs->opcode2) {
         ht = hde32_table + DELTA_PREFIXES;
-        if (ht[ht[opcode / 4] + (opcode % 4)] & pref)
+        /* F3 0F BC and F3 0F BD are TZCNT and LZCNT, not a misplaced prefix. */
+        if ((ht[ht[opcode / 4] + (opcode % 4)] & pref) &&
+            !((opcode == 0xbc || opcode == 0xbd) && (pref & PRE_F3)))
             hs->flags |= F_ERROR | F_ERROR_OPCODE;
     }
 
@@ -208,7 +224,8 @@ unsigned int hde32_disasm(const void *code, hde32s *hs)
       no_error_operand:
 
         c = *p++;
-        if (m_reg <= 1) {
+        /* only the one-byte F6 and F7 have an immediate, 0F F6 and 0F F7 do not */
+        if (!hs->opcode2 && m_reg <= 1) {
             if (opcode == 0xf6)
                 cflags |= C_IMM8;
             else if (opcode == 0xf7)

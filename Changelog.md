@@ -4,6 +4,18 @@ Lilu Changelog
 - Added Tiger Lake H CPU model, thanks @Elezorn
 - Added Alder Lake-N CPU model, thanks @wl-danshari
 - Added Raptor Lake-N CPU model, thanks @samuelnotfounds
+- Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `tzcnt`, `lzcnt`, and 32-bit addressing
+- Fixed function routing with relative instructions in the prologue
+- Fixed missing notifications for kexts loaded or requested along with already loaded kexts
+- Fixed kext loading failures due to unrelated earlier patcher errors
+- Fixed kernel panic when kernel patcher initialisation is retried
+- Fixed infinite loop when replacing with an empty pattern in `findAndReplaceWithMask`
+- Fixed user patches when several plugins patch the same file
+- Fixed `__DATA` address detection in dyld shared cache maps
+- Fixed race condition when patching several processes started at once
+- Fixed dyld shared cache path matching with 10 or more subcaches
+- Fixed infinite wait at boot without board-id or model
+- Fixed EFI variable access reporting success when unavailable, and its arguments on EFI32
 
 #### v1.7.2
 - Fixed AMDSupport lockups & panics in macOS 26

@@ -596,7 +596,14 @@ void BaseDeviceInfo::updateModelInfo() {
 	}
 
 	// Try the legacy approach for old MacEFI and VMware.
-	while (modelIdentifier[0] == '\0' || boardIdentifier[0] == '\0') {
+	// The properties may appear later, but the system must be able to boot without them, so do not wait forever.
+	static constexpr size_t MaxModelAttempts {10000};
+	for (size_t attempt = 0; modelIdentifier[0] == '\0' || boardIdentifier[0] == '\0'; attempt++) {
+		if (attempt == MaxModelAttempts) {
+			SYSLOG("dev", "giving up on model information, model is %s and board-id is %s", modelIdentifier, boardIdentifier);
+			break;
+		}
+
 		auto entry = IORegistryEntry::fromPath("/", gIODTPlane);
 		if (entry) {
 			bool modelReady = false;
@@ -630,11 +637,11 @@ void BaseDeviceInfo::updateModelInfo() {
 
 			entry->release();
 		} else {
-			SYSLOG("dev", "failed to get DT root");
+			SYSLOG_COND(attempt == 0, "dev", "failed to get DT root");
 		}
 
 		if (modelIdentifier[0] == '\0' || boardIdentifier[0] == '\0') {
-			SYSLOG("dev", "failed to obtain model information, retrying...");
+			SYSLOG_COND(attempt == 0, "dev", "failed to obtain model information, retrying...");
 			IOSleep(1);
 		}
 	}

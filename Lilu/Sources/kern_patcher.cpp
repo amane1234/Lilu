@@ -80,8 +80,19 @@ void KernelPatcher::deinit() {
 	}
 	kpatches.deinit();
 
-	// Deallocate kinfos
+#ifdef LILU_KEXTPATCH_SUPPORT
+	// The kext listeners are no longer routed, and init may be called again
+	if (that == this) that = nullptr;
+	khandlers.deinit();
+	waitingForAlreadyLoadedKexts = false;
+#endif /* LILU_KEXTPATCH_SUPPORT */
+
+	// Deallocate kinfos, the deleter does not free the buffers they own
+	for (size_t i = 0, n = kinfos.size(); i < n; i++)
+		kinfos[i]->deinit();
 	kinfos.deinit();
+	// This one pointed to one of kinfos
+	prelinkInfo = nullptr;
 
 	// It is assumed that only one active instance of KernelPatcher is allowed
 	if (kernelWriteLock) {
@@ -146,7 +157,8 @@ size_t KernelPatcher::loadKinfo(KernelPatcher::KextInfo *info) {
 
 	auto idx = loadKinfo(info->id, info->paths, info->pathNum, false,
 	                     info->sys[KextInfo::FSOnly], info->sys[KextInfo::FSFallback]);
-	if (getError() == Error::NoError || getError() == Error::AlreadyDone) {
+	// Do not look at the error code, it may be left from an unrelated earlier failure
+	if (idx != INVALID) {
 		info->loadIndex = idx;
 		DBGLOG("patcher", "loaded kinfo %s at %lu index", info->id, idx);
 	}
@@ -188,6 +200,12 @@ void KernelPatcher::eraseCoverageInstPrefix(mach_vm_address_t addr, size_t count
 
 	off_t totalInstSize = 0;
 	for (size_t i = 0; i < count; i++) {
+		// Nothing after a jump belongs to the prologue. In particular, a long jump of an already routed
+		// function is followed by an address, which must not be mistaken for instructions.
+		if (*reinterpret_cast<decltype(&LongJumpPrefix)>(addr) == LongJumpPrefix ||
+			*reinterpret_cast<decltype(&SmallJumpPrefix)>(addr) == SmallJumpPrefix)
+			break;
+
 		auto instSize = Disassembler::quickInstructionSize(reinterpret_cast<mach_vm_address_t>(addr), 1);
 		if (instSize == 0) break; // Unknown instruction
 
@@ -229,7 +247,6 @@ void KernelPatcher::setupKextListening() {
 	// We have already done this
 	if (that) return;
 
-
 	kextKmods = reinterpret_cast<kmod_info_t **>(solveSymbol(KernelID, "_kmod"));
 
 	if (kextKmods) {
@@ -238,6 +255,9 @@ void KernelPatcher::setupKextListening() {
 		code = Error::NoSymbolFound;
 		return;
 	}
+
+	// Allow static functions to access the patcher body. They may be called as soon as they are routed.
+	that = this;
 
 #if defined(__i386__)
 	if (getKernelVersion() >= KernelVersion::SnowLeopard) {
@@ -249,7 +269,9 @@ void KernelPatcher::setupKextListening() {
 
 		if (!routeMultiple(KernelID, requests, arrsize(requests))) {
 			SYSLOG("patcher", "failed to route kext listener functions");
-			return;
+			code = Error::KextListeningFailure;
+			// A function that is routed already needs the patcher body to call the original
+			if (!orgOSKextUnload) that = nullptr;
 		}
 #if defined(__i386__)
 	} else {
@@ -257,15 +279,11 @@ void KernelPatcher::setupKextListening() {
 		KernelPatcher::RouteRequest request("_kmod_create_internal", onKmodCreateInternal, orgKmodCreateInternal);
 		if (!routeMultiple(KernelID, &request, 1)) {
 			SYSLOG("patcher", "failed to route kext listener function");
-			return;
+			code = Error::KextListeningFailure;
+			if (!orgKmodCreateInternal) that = nullptr;
 		}
 	}
 #endif
-
-	if (getError() == Error::NoError) {
-		// Allow static functions to access the patcher body
-		that = this;
-	}
 }
 
 void KernelPatcher::waitOnKext(KextHandler *handler) {
@@ -289,6 +307,9 @@ void KernelPatcher::updateKextHandlerFeatures(KextInfo *info) {
 		if (!strcmp(khandlers[i]->id, info->id)) {
 			khandlers[i]->loaded |= info->sys[KextInfo::Loaded];
 			khandlers[i]->reloadable |= info->sys[KextInfo::Reloadable];
+			// The kext may already be there, and the first request might not have asked to look for it
+			if (khandlers[i]->loaded)
+				waitingForAlreadyLoadedKexts = true;
 			break;
 		}
 	}
@@ -317,6 +338,12 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *patch, uint8_t *starting
 	uint8_t *currentAddress = kextAddress;
 	if (currentAddress < startingAddress)
 		currentAddress = startingAddress;
+
+	if (!currentAddress) {
+		SYSLOG("patcher", "lookup patch provided for a kext that is not loaded");
+		code = Error::MemoryIssue;
+		return;
+	}
 
 	uint8_t *endingAddress = kextAddress + kextSize;
 	uint8_t *maxBase = startingAddress ? startingAddress : kextAddress;
@@ -376,8 +403,8 @@ void KernelPatcher::freeFileBufferResources() {
 void KernelPatcher::activate() {
 #ifdef LILU_KEXTPATCH_SUPPORT
 	if (getKernelVersion() >= KernelVersion::BigSur && waitingForAlreadyLoadedKexts) {
-		processAlreadyLoadedKexts();
 		waitingForAlreadyLoadedKexts = false;
+		processAlreadyLoadedKexts();
 	}
 #endif
 
@@ -434,6 +461,10 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 			PANIC("patcher", "previous plugin had short jump type on a multiroute function, this is not allowed");
 		if (jumpType == JumpType::Short)
 			PANIC("patcher", "current plugin has short jump type on a multiroute function, this is not allowed");
+
+		// The space for a long jump is already taken, so keep it long. A short jump would forbid the next route.
+		if (prevJump == JumpType::Long)
+			absolute = true;
 
 		// Make sure to use just 6 bytes for medium routes instead of 14.
 		if (prevJump == JumpType::Medium) {
@@ -712,7 +743,8 @@ bool KernelPatcher::findAndReplaceWithMask(void *data, size_t dataSize, const vo
 		}
 
 		replCount++;
-		dataOffset += replaceSize;
+		// Go past the found bytes and past the written ones. replaceSize may be smaller, even 0.
+		dataOffset += replaceMask == nullptr && replaceSize > findSize ? replaceSize : findSize;
 
 		// check replace count if requested
 		if (count > 0) {
@@ -783,7 +815,8 @@ mach_vm_address_t KernelPatcher::readChain(mach_vm_address_t from, JumpType &jum
 #if defined(__i386__)
 		auto disp = *reinterpret_cast<uint32_t *>(from + sizeof(LongJumpPrefix));
 		jumpType = JumpType::Long;
-		return *reinterpret_cast<mach_vm_address_t *>(disp);
+		// mach_vm_address_t is 64-bit here, while the stored address is not
+		return *reinterpret_cast<uint32_t *>(disp);
 #elif defined(__x86_64__)
 		auto disp = *reinterpret_cast<int32_t *>(from + sizeof(LongJumpPrefix));
 		jumpType = disp != 0 ? JumpType::Medium : JumpType::Long;
@@ -797,6 +830,77 @@ mach_vm_address_t KernelPatcher::readChain(mach_vm_address_t from, JumpType &jum
 		return from + SmallJump + *reinterpret_cast<int32_t *>(from + sizeof(SmallJumpPrefix));
 	}
 	return 0;
+}
+
+/**
+ *  Fix the instructions copied to another address, which refer to memory relative to themselves
+ *
+ *  @param dst   copied instructions
+ *  @param src   original address of the instructions
+ *  @param size  size of the instructions
+ *
+ *  @return false if the instructions cannot work at the new address
+ */
+static bool relocateInstructions(uint8_t *dst, mach_vm_address_t src, size_t size) {
+	auto delta = static_cast<int64_t>(src - reinterpret_cast<mach_vm_address_t>(dst));
+
+	for (size_t off = 0; off < size;) {
+		Disassembler::hde_t hs;
+		size_t len = Disassembler::hdeDisasm(reinterpret_cast<mach_vm_address_t>(dst + off), &hs);
+		if ((hs.flags & F_ERROR) || len > size - off)
+			return false;
+
+		size_t next = off + len;
+		size_t fixup = 0;
+
+		if (hs.flags & F_RELATIVE) {
+			int64_t target = static_cast<int64_t>(next);
+			if (hs.flags & F_IMM32) {
+				target += static_cast<int32_t>(hs.imm.imm32);
+				fixup = next - sizeof(uint32_t);
+			} else if (hs.flags & F_IMM8) {
+				target += static_cast<int8_t>(hs.imm.imm8);
+			} else {
+				return false;
+			}
+
+			// Jumps within the copied area, including the jump back following it, stay correct.
+			// A call there obtains its own address, which is different now.
+			if (target >= 0 && target <= static_cast<int64_t>(size)) {
+				if (hs.opcode == 0xE8)
+					return false;
+				fixup = 0;
+			} else if (!fixup)
+				return false;
+		}
+#if defined(__x86_64__)
+		else if ((hs.flags & F_MODRM) && (hs.flags & F_DISP32) && hs.modrm_mod == 0 && hs.modrm_rm == 5) {
+			if (hs.flags & F_PREFIX_67)
+				return false;
+			// The displacement is followed only by the immediate value
+			fixup = next - sizeof(uint32_t);
+			if (hs.flags & F_IMM8) fixup -= sizeof(uint8_t);
+			if (hs.flags & F_IMM16) fixup -= sizeof(uint16_t);
+			if (hs.flags & F_IMM32) fixup -= sizeof(uint32_t);
+		}
+#endif
+
+		if (fixup) {
+			int32_t value;
+			lilu_os_memcpy(&value, dst + fixup, sizeof(value));
+			int64_t fixed = value + delta;
+			value = static_cast<int32_t>(fixed);
+#if defined(__x86_64__)
+			if (value != fixed)
+				return false;
+#endif
+			lilu_os_memcpy(dst + fixup, &value, sizeof(value));
+		}
+
+		off = next;
+	}
+
+	return true;
 }
 
 mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t min, const uint8_t *opcodes, size_t opnum) {
@@ -827,16 +931,23 @@ mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t
 		SYSLOG("patcher", "not enough executable memory requested %lu have %lu", newOff+1, TempExecutableMemorySize);
 		code = Error::DisasmFailure;
 	} else {
-		tempExecutableMemoryOff = newOff;
-
 		// Copy the opcodes if any
 		if (opnum > 0)
 			lilu_os_memcpy(tempDataPtr, opcodes, opnum);
 
-		// Copy the prologue, assuming it is PIC
+		// Copy the prologue, and fix whatever is not PIC
 		lilu_os_memcpy(tempDataPtr + opnum, reinterpret_cast<void *>(func), off);
+		bool relocated = relocateInstructions(tempDataPtr + opnum, func, off);
 
 		MachInfo::setKernelWriting(false, kernelWriteLock);
+
+		if (!relocated) {
+			SYSLOG("patcher", "cannot move the prologue at " PRIKADDR, CASTKADDR(func));
+			code = Error::DisasmFailure;
+			return 0;
+		}
+
+		tempExecutableMemoryOff = newOff;
 
 		// Clear previous error to not rely on the user
 		clearError();
@@ -858,23 +969,28 @@ mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t
 OSReturn KernelPatcher::onOSKextUnload(void *thisKext) {
 	OSReturn status = kOSReturnError;
 
-	if (that) {
+	auto patcher = that;
+	if (patcher) {
 		// Prevent handling kexts if we are unloading, which may change the head of the kmod list.
-		that->isKextUnloading = true;
-		status = FunctionCast(onOSKextUnload, that->orgOSKextUnload)(thisKext);
-		that->isKextUnloading = false;
+		patcher->isKextUnloading = true;
+		status = FunctionCast(onOSKextUnload, patcher->orgOSKextUnload)(thisKext);
+		patcher->isKextUnloading = false;
 	}
 
 	return status;
 }
 
 void KernelPatcher::onOSKextSaveLoadedKextPanicList() {
-	if (!that || !atomic_load_explicit(&that->activated, memory_order_relaxed)) {
+	if (!that) {
 		return;
 	}
-	
+
 	FunctionCast(onOSKextSaveLoadedKextPanicList, that->orgOSKextSaveLoadedKextPanicList)();
-	
+
+	if (!atomic_load_explicit(&that->activated, memory_order_relaxed)) {
+		return;
+	}
+
 	// Flag set during OSKext::unload() to prevent triggering during an unload.
 	if (that->isKextUnloading) {
 		return;
@@ -882,18 +998,11 @@ void KernelPatcher::onOSKextSaveLoadedKextPanicList() {
 	
 	DBGLOG("patcher", "invoked at kext loading");
 
-	if (that->waitingForAlreadyLoadedKexts) {
-		that->processAlreadyLoadedKexts();
-		that->waitingForAlreadyLoadedKexts = false;
+	kmod_info_t *kmod = *that->kextKmods;
+	if (kmod) {
+		that->processLoadedKext(kmod);
 	} else {
-		kmod_info_t *kmod = *that->kextKmods;
-		if (kmod) {
-			DBGLOG("patcher", "newly loaded kext is " PRIKADDR " and its name is %.*s (start func is " PRIKADDR ")",
-						 CASTKADDR((uint64_t)kmod->address), KMOD_MAX_NAME, kmod->name, CASTKADDR((uint64_t)kmod->start));
-			that->processKext(kmod, false);
-		} else {
-			SYSLOG("patcher", "no kext is currently loaded, this should not happen");
-		}
+		SYSLOG("patcher", "no kext is currently loaded, this should not happen");
 	}
 }
 
@@ -906,15 +1015,7 @@ kern_return_t KernelPatcher::onKmodCreateInternal(kmod_info_t *kmod, kmod_t *id)
 	kern_return_t result = FunctionCast(onKmodCreateInternal, that->orgKmodCreateInternal)(kmod, id);
 	if (result == KERN_SUCCESS) {
 		DBGLOG("patcher", "invoked at kext loading");
-		
-		if (that->waitingForAlreadyLoadedKexts) {
-			that->processAlreadyLoadedKexts();
-			that->waitingForAlreadyLoadedKexts = false;
-		} else {
-			DBGLOG("patcher", "newly loaded kext is " PRIKADDR " and its name is %.*s (start func is " PRIKADDR ")",
-						 CASTKADDR((uint64_t)kmod->address), KMOD_MAX_NAME, kmod->name, CASTKADDR((uint64_t)kmod->start));
-			that->processKext(kmod, false);
-		}
+		that->processLoadedKext(kmod);
 	}
 	
 	return result;
@@ -948,11 +1049,24 @@ void KernelPatcher::processKext(kmod_info_t *kmod, bool loaded) {
 	}
 }
 
-void KernelPatcher::processAlreadyLoadedKexts() {
+void KernelPatcher::processAlreadyLoadedKexts(kmod_info_t *skip) {
 	DBGLOG("patcher", "processing already loaded kexts by iterating over all kmods");
 
 	for (kmod_info_t *kmod = *kextKmods; kmod; kmod = kmod->next) {
-		processKext(kmod, true);
+		if (kmod != skip)
+			processKext(kmod, true);
 	}
+}
+
+void KernelPatcher::processLoadedKext(kmod_info_t *kmod) {
+	if (waitingForAlreadyLoadedKexts) {
+		// The new kext is handled below, for it might not have a handler looking for already loaded kexts
+		waitingForAlreadyLoadedKexts = false;
+		processAlreadyLoadedKexts(kmod);
+	}
+
+	DBGLOG("patcher", "newly loaded kext is " PRIKADDR " and its name is %.*s (start func is " PRIKADDR ")",
+		   CASTKADDR((uint64_t)kmod->address), KMOD_MAX_NAME, kmod->name, CASTKADDR((uint64_t)kmod->start));
+	processKext(kmod, false);
 }
 #endif /* LILU_KEXTPATCH_SUPPORT */

@@ -29,10 +29,17 @@ OSDefineMetaClassAndStructors(PRODUCT_NAME, IOService)
 #if defined(__i386__)
 kauth_listener_t kauth_listener_vnode;
 extern "C" int kauth_callback(kauth_cred_t credential, void *idata, kauth_action_t action, uintptr_t arg0, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3) {
-	kauth_unlisten_scope(kauth_listener_vnode);
-	ADDPR(config).policyInit("kauth_listen: " KAUTH_SCOPE_VNODE);
-	
-	return KAUTH_RESULT_ALLOW;
+	static _Atomic(bool) handled = false;
+
+	// We may be called before kauth_listen_scope returns, wait for the next call then.
+	// Stop listening first, since the initialisation accesses files, and do it only once.
+	if (kauth_listener_vnode && !atomic_exchange_explicit(&handled, true, memory_order_relaxed)) {
+		kauth_unlisten_scope(kauth_listener_vnode);
+		ADDPR(config).policyInit("kauth_listen: " KAUTH_SCOPE_VNODE);
+	}
+
+	// This is only a notification for us, the decision belongs to others.
+	return KAUTH_RESULT_DEFER;
 }
 #endif
 
@@ -124,6 +131,8 @@ bool Configuration::performCommonInit() {
 		atomic_store_explicit(&initialised, true, memory_order_relaxed);
 	} else {
 		DBGLOG("config", "initialisation failed");
+		// The callbacks of the plugins were already called, do not let the policy handlers try again.
+		atomic_store_explicit(&initialised, true, memory_order_relaxed);
 		userPatcher.deinit();
 		kernelPatcher.deinit();
 		kernelPatcher.clearError();
@@ -215,11 +224,14 @@ void Configuration::saveCustomDebugOnDisk(thread_call_param_t, thread_call_param
 		auto logBuf = Buffer::create<uint8_t>(MaxDebugBufferSize);
 		if (logBuf) {
 			size_t logBufSize = 0;
+			// Interrupt handlers may log as well, see lilu_os_log
+			bool interrupts = MachInfo::setInterrupts(false);
 			IOSimpleLockLock(ADDPR(config).debugLock);
 			logBufSize = ADDPR(config).debugBufferLength;
 			if (logBufSize > 0)
 				lilu_os_memcpy(logBuf, ADDPR(config).debugBuffer, logBufSize);
 			IOSimpleLockUnlock(ADDPR(config).debugLock);
+			if (interrupts) MachInfo::setInterrupts(true);
 
 			if (logBufSize > 0) {
 				char name[64];

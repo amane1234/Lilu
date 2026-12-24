@@ -314,6 +314,18 @@ static void test_symbols(long cases) {
     CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0x2000, 4, 0x1000, "_foo", &pv), "strtab below buffer");
     CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0xfffffff0u, 1000000, 0xfffffff0u, "_foo", &pv), "huge offsets");
     CHECK(!lilu_mach_solve_symbol(a.p, 0, 0, 0, 1000, 0, "_foo", &pv), "empty buffer");
+
+    // An undefined symbol is only a reference to another binary. The original returns its value, 0, plus the slide.
+    std::vector<uint8_t> u(64, 0);
+    memcpy(&u[32], "_foo", 5);
+    u[4] = 0x01; // N_UNDF | N_EXT
+    Buf c(u);
+    CHECK(!lilu_mach_solve_symbol(c.p, 64, 0x1000, 0x1000, 1, 0x1020, "_foo", &pv), "undefined symbol");
+    u[16 + 4] = 0x0f; // N_SECT | N_EXT
+    put64(u, 16 + 8, 0x1234);
+    Buf d(u);
+    pv = 0;
+    CHECK(lilu_mach_solve_symbol(d.p, 64, 0x1000, 0x1000, 2, 0x1020, "_foo", &pv) && pv == 0x1234, "defined after undefined symbol");
 }
 
 // ---- address slots ----

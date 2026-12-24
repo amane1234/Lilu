@@ -32,6 +32,8 @@ void lilu_os_log(const char *format, ...) {
 	if (ADDPR(config).debugLock && ADDPR(config).debugBuffer) {
 		size_t len = strlen(tmp);
 		if (len > 0) {
+			// An interrupt handler that logs would spin forever on a lock held by the code it interrupted
+			bool interrupts = MachInfo::setInterrupts(false);
 			IOSimpleLockLock(ADDPR(config).debugLock);
 			size_t current = ADDPR(config).debugBufferLength;
 			size_t left = Configuration::MaxDebugBufferSize - current;
@@ -41,6 +43,7 @@ void lilu_os_log(const char *format, ...) {
 				ADDPR(config).debugBufferLength += len;
 			}
 			IOSimpleLockUnlock(ADDPR(config).debugLock);
+			if (interrupts) MachInfo::setInterrupts(true);
 		}
 	}
 #endif
@@ -119,7 +122,13 @@ size_t lilu_strlcpy(char *dst, const char *src, size_t siz) {
 bool Page::alloc() {
 	if (p && vm_deallocate(kernel_map, reinterpret_cast<vm_address_t>(p), PAGE_SIZE) != KERN_SUCCESS)
 		return false;
-	return vm_allocate(kernel_map, reinterpret_cast<vm_address_t *>(&p), PAGE_SIZE, VM_FLAGS_ANYWHERE) == KERN_SUCCESS;
+	// Do not keep the released page when the allocation fails
+	p = nullptr;
+	vm_address_t addr = 0;
+	if (vm_allocate(kernel_map, &addr, PAGE_SIZE, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+		return false;
+	p = reinterpret_cast<uint8_t *>(addr);
+	return true;
 }
 
 bool Page::protect(vm_prot_t prot) {

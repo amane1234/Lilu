@@ -2,8 +2,15 @@
 # (MachReference.hpp) and the LZVN/LZSS decoders (lzvn/lzvn.c, CompressionReference.hpp).
 #   make -C Tests test-rust            # needs cargo (rustup) on PATH
 #   make -C Tests test-rust CASES=1000000
-CXX ?= clang++
-CC ?= clang
+# and of the instruction lengths of hde, which needs no cargo:
+#   make -C Tests test-hde
+# make predefines CC and CXX, so ?= would have no effect
+ifeq ($(origin CXX),default)
+CXX = clang++
+endif
+ifeq ($(origin CC),default)
+CC = clang
+endif
 CASES ?= 200000
 # alignment: the original reads 64-bit fields of 4-aligned load commands through typed pointers (fine on x86, the
 # port uses unaligned reads), so only that check is off
@@ -12,7 +19,7 @@ CXXFLAGS = -std=c++17 -g -O1 -Wall -Wextra -Wno-unused-parameter $(SAN)
 RUST_OBJ = ../LiluMachCoreRust/target/obj/lilu_mach_core.o
 RUST_SRC = $(wildcard ../LiluMachCoreRust/src/*.rs)
 
-all: test-rust
+all: test-hde test-rust
 
 build/rust-object: $(RUST_SRC) ../LiluMachCoreRust/build-object.sh
 	cd ../LiluMachCoreRust && ./build-object.sh
@@ -34,7 +41,14 @@ test-rust: build/mach_diff build/compression_diff
 	CASES=$(CASES) ./build/mach_diff
 	CASES=$(CASES) ./build/compression_diff
 
+build/hde_test: HdeTest.c HdeTest32.c ../hde/hde64.c ../hde/hde64.h ../hde/table64.h ../hde/hde32.c ../hde/hde32.h ../hde/table32.h
+	mkdir -p build
+	$(CC) -std=gnu11 -g -O1 -Wall -Wextra HdeTest.c HdeTest32.c -o $@
+
+test-hde: build/hde_test
+	./build/hde_test
+
 clean:
 	rm -rf build ../LiluMachCoreRust/target
 
-.PHONY: all test-rust clean
+.PHONY: all test-rust test-hde clean
