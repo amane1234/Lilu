@@ -512,36 +512,40 @@ bool UserPatcher::injectPayload(vm_map_t taskPort, uint8_t *payload, size_t size
 
 			uint8_t *currPtr = tmpBufferData + hdrSize;
 			for (uint32_t i = 0; i < machHeader->ncmds; i++) {
-				// Commands must start within sizeofcmds. The buffer has a page to spare after it,
-				// so the fixed offsets below stay inside.
-				if (static_cast<size_t>(currPtr - tmpBufferData) > newEp - sizeof(load_command)) {
+				// The image chooses these sizes. Commands must lie within sizeofcmds.
+				size_t cmdsLeft = newEp - static_cast<size_t>(currPtr - tmpBufferData);
+				if (cmdsLeft < sizeof(load_command)) {
 					SYSLOG("user", "load command %u exceeds image header", i);
 					return false;
 				}
 				auto cmd = reinterpret_cast<load_command *>(currPtr);
 				// With no progress this could take ncmds iterations, a value that the image chooses
-				if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > newEp) {
+				if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > cmdsLeft) {
 					SYSLOG("user", "load command %u has invalid size %u", i, cmd->cmdsize);
 					return false;
 				}
 
 				if (cmd->cmd == LC_MAIN) {
 					static constexpr size_t MainOff {0x8};
-					entry64 = reinterpret_cast<uint64_t *>(currPtr + MainOff);
-					vmEp = false;
+					if (cmd->cmdsize >= MainOff + sizeof(uint64_t)) {
+						entry64 = reinterpret_cast<uint64_t *>(currPtr + MainOff);
+						vmEp = false;
+					}
 				} else if (cmd->cmd == LC_UNIXTHREAD) {
 					if (machHeader->magic == MH_MAGIC_64) {
 						static constexpr size_t UnixThreadOff64 {0x90};
-						entry64 = reinterpret_cast<uint64_t *>(currPtr + UnixThreadOff64);
+						if (cmd->cmdsize >= UnixThreadOff64 + sizeof(uint64_t))
+							entry64 = reinterpret_cast<uint64_t *>(currPtr + UnixThreadOff64);
 					} else {
 						static constexpr size_t UnixThreadOff32 {0x38};
-						entry32 = reinterpret_cast<uint32_t *>(currPtr + UnixThreadOff32);
+						if (cmd->cmdsize >= UnixThreadOff32 + sizeof(uint32_t))
+							entry32 = reinterpret_cast<uint32_t *>(currPtr + UnixThreadOff32);
 					}
-				} else if (cmd->cmd == LC_SEGMENT) {
+				} else if (cmd->cmd == LC_SEGMENT && cmd->cmdsize >= sizeof(segment_command)) {
 					auto seg = reinterpret_cast<segment_command *>(currPtr);
 					if (seg->fileoff == 0 && seg->filesize > 0)
 						vmBase = seg->vmaddr;
-				} else if (cmd->cmd == LC_SEGMENT_64) {
+				} else if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
 					auto seg = reinterpret_cast<segment_command_64 *>(currPtr);
 					if (seg->fileoff == 0 && seg->filesize > 0)
 						vmBase = seg->vmaddr;

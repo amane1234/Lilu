@@ -36,7 +36,8 @@ void LiluAPI::deinit() {
 }
 
 LiluAPI::Error LiluAPI::requestAccess(size_t version, bool check) {
-	if (!ADDPR(config).startSuccess)
+	// There is no access without the lock, its allocation may fail
+	if (!ADDPR(config).startSuccess || !access)
 		return Error::Offline;
 
 	constexpr size_t currversion = parseModuleVersion(xStringify(MODULE_VERSION));
@@ -234,10 +235,10 @@ LiluAPI::Error LiluAPI::onEntitlementRequest(t_entitlementRequested callback, vo
 }
 
 void LiluAPI::finaliseRequests() {
-	// Block any new requests
-	IOLockLock(access);
+	// Block any new requests, there cannot be any without the lock
+	if (access) IOLockLock(access);
 	apiRequestsOver = true;
-	IOLockUnlock(access);
+	if (access) IOLockUnlock(access);
 }
 
 void LiluAPI::processPatcherLoadCallbacks(KernelPatcher &patcher) {

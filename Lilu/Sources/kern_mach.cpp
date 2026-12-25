@@ -617,9 +617,10 @@ uint8_t *MachInfo::findImage(const char *identifier, uint32_t &imageSize, mach_v
 							} else {
 								SYSLOG("mach", "invalid addresses of kext %s at %u of %u prelink", identifier, i, imageNum);
 							}
+						} else {
+							SYSLOG("mach", "unable to obtain addr and size for %s at %u of %u prelink", identifier, i, imageNum);
 						}
 
-						SYSLOG("mach", "unable to obtain addr and size for %s at %u of %u prelink", identifier, i, imageNum);
 						return nullptr;
 					}
 				} else {

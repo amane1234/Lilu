@@ -374,7 +374,8 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *patch, uint8_t *starting
 			for (size_t j = 0; j < patch->size; j++)
 				currentAddress[j] = patch->replace[j];
 			changes++;
-			currentAddress++;
+			// Continue after the replaced bytes, they must not be matched again
+			currentAddress += patch->size;
 		}
 	}
 
@@ -582,23 +583,19 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 		MachInfo::setKernelWriting(false, kernelWriteLock);
 
 		if (revertible) {
-			bool oidx = kpatches.push_back<4>(opcode);
-			bool aidx = kpatches.push_back<4>(argument);
-			bool didx = disp ? kpatches.push_back<4>(disp) : false;
+			Patch::All *patches[] {opcode, argument, disp};
+			const size_t total = disp ? 3 : 2;
 
-			if (oidx && aidx && (!disp || didx))
+			// Reserve first, so that storing the patches below cannot fail half way
+			if (kpatches.reserve<4>(kpatches.size() + total)) {
+				for (size_t i = 0; i < total; i++) {
+					if (!kpatches.push_back<4>(patches[i]))
+						Patch::deleter(patches[i]);
+				}
 				return trampoline;
+			}
 
 			SYSLOG("patcher", "failed to store patches for later removal, you are in trouble");
-			// The stored ones are the last elements, erasing frees them. Free the rest here.
-#ifndef __clang_analyzer__
-			for (size_t i = oidx + aidx + didx; i > 0; i--)
-				kpatches.erase(kpatches.last());
-			if (!oidx) Patch::deleter(opcode);
-			if (!aidx) Patch::deleter(argument);
-			if (disp && !didx) Patch::deleter(disp);
-#endif
-			return trampoline;
 		}
 	}
 

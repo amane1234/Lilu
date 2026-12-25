@@ -16,6 +16,8 @@ Lilu Changelog
 - Fixed race condition when patching several processes started at once
 - Fixed dyld shared cache path matching with 10 or more subcaches
 - Fixed infinite wait at boot without board-id or model
+- Fixed lookup patches matching their own output, thanks @kodeaqua
+- Fixed command size checks in `injectPayload`, patch storage, and API lock failure handling, thanks @kodeaqua
 - Fixed EFI variable access reporting success when unavailable, and its arguments on EFI32
 
 #### v1.7.2

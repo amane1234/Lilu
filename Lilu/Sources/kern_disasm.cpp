@@ -52,6 +52,8 @@ bool Disassembler::init(bool detailed) {
 		err = cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
 		if (err != CS_ERR_OK) {
 			SYSLOG("disasm", "capstone instruction detalisation unsupported (%d)", err);
+			// Otherwise the next call would succeed without the details
+			deinit();
 			return false;
 		}
 	}
