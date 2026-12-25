@@ -21,7 +21,8 @@ To compile a plugin copy the debug version of Lilu.kext into its directory.
 Mach-O reading and LZVN and LZSS decoding are implemented in Rust (`LiluMachCoreRust`) for both x86_64 and 32-bit (ACID32).  
 This needs [Rust](https://rustup.rs). The build adds what is missing with `rustup`: the `x86_64-apple-darwin` target, and the `rust-src` component for the 32-bit slice.  
 Host tests of the Rust code against the C/C++ it replaced: `make -C Tests test-rust`.  
-Host tests of the instruction length disassembler: `make -C Tests test-hde`.
+Host tests of the instruction length disassembler: `make -C Tests test-hde`.  
+Host tests of moving function prologues to trampolines: `make -C Tests test-relocate`.
 
 #### Configuration
 - Add `-liludbg` to enable debug printing (available in DEBUG binaries).

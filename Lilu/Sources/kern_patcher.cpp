@@ -11,6 +11,8 @@
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_iokit.hpp>
 
+#include "kern_relocate.hpp"
+
 #include <mach/mach_types.h>
 
 #include <IOKit/IOService.h>
@@ -829,77 +831,6 @@ mach_vm_address_t KernelPatcher::readChain(mach_vm_address_t from, JumpType &jum
 	return 0;
 }
 
-/**
- *  Fix the instructions copied to another address, which refer to memory relative to themselves
- *
- *  @param dst   copied instructions
- *  @param src   original address of the instructions
- *  @param size  size of the instructions
- *
- *  @return false if the instructions cannot work at the new address
- */
-static bool relocateInstructions(uint8_t *dst, mach_vm_address_t src, size_t size) {
-	auto delta = static_cast<int64_t>(src - reinterpret_cast<mach_vm_address_t>(dst));
-
-	for (size_t off = 0; off < size;) {
-		Disassembler::hde_t hs;
-		size_t len = Disassembler::hdeDisasm(reinterpret_cast<mach_vm_address_t>(dst + off), &hs);
-		if ((hs.flags & F_ERROR) || len > size - off)
-			return false;
-
-		size_t next = off + len;
-		size_t fixup = 0;
-
-		if (hs.flags & F_RELATIVE) {
-			int64_t target = static_cast<int64_t>(next);
-			if (hs.flags & F_IMM32) {
-				target += static_cast<int32_t>(hs.imm.imm32);
-				fixup = next - sizeof(uint32_t);
-			} else if (hs.flags & F_IMM8) {
-				target += static_cast<int8_t>(hs.imm.imm8);
-			} else {
-				return false;
-			}
-
-			// Jumps within the copied area, including the jump back following it, stay correct.
-			// A call there obtains its own address, which is different now.
-			if (target >= 0 && target <= static_cast<int64_t>(size)) {
-				if (hs.opcode == 0xE8)
-					return false;
-				fixup = 0;
-			} else if (!fixup)
-				return false;
-		}
-#if defined(__x86_64__)
-		else if ((hs.flags & F_MODRM) && (hs.flags & F_DISP32) && hs.modrm_mod == 0 && hs.modrm_rm == 5) {
-			if (hs.flags & F_PREFIX_67)
-				return false;
-			// The displacement is followed only by the immediate value
-			fixup = next - sizeof(uint32_t);
-			if (hs.flags & F_IMM8) fixup -= sizeof(uint8_t);
-			if (hs.flags & F_IMM16) fixup -= sizeof(uint16_t);
-			if (hs.flags & F_IMM32) fixup -= sizeof(uint32_t);
-		}
-#endif
-
-		if (fixup) {
-			int32_t value;
-			lilu_os_memcpy(&value, dst + fixup, sizeof(value));
-			int64_t fixed = value + delta;
-			value = static_cast<int32_t>(fixed);
-#if defined(__x86_64__)
-			if (value != fixed)
-				return false;
-#endif
-			lilu_os_memcpy(dst + fixup, &value, sizeof(value));
-		}
-
-		off = next;
-	}
-
-	return true;
-}
-
 mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t min, const uint8_t *opcodes, size_t opnum) {
 	// Doing it earlier to workaround stack corruption due to a possible 10.12 bug.
 	// Otherwise in rare cases there will be random KPs with corrupted stack data.
@@ -920,37 +851,43 @@ mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t
 	}
 
 	uint8_t *tempDataPtr = reinterpret_cast<uint8_t *>(tempExecutableMemory) + tempExecutableMemoryOff;
+	size_t tempDataSize = TempExecutableMemorySize - tempExecutableMemoryOff;
 
-	size_t newOff = tempExecutableMemoryOff + off + LongJump + opnum;
-
-	if (newOff >= TempExecutableMemorySize) {
+	// This is the minimum, the moved prologue may be longer than the original one
+	if (opnum + off + LongJump >= tempDataSize) {
 		MachInfo::setKernelWriting(false, kernelWriteLock);
-		SYSLOG("patcher", "not enough executable memory requested %lu have %lu", newOff+1, TempExecutableMemorySize);
+		SYSLOG("patcher", "not enough executable memory requested %lu have %lu", opnum + off + LongJump, tempDataSize);
 		code = Error::DisasmFailure;
 	} else {
 		// Copy the opcodes if any
 		if (opnum > 0)
 			lilu_os_memcpy(tempDataPtr, opcodes, opnum);
 
-		// Copy the prologue, and fix whatever is not PIC
-		lilu_os_memcpy(tempDataPtr + opnum, reinterpret_cast<void *>(func), off);
-		bool relocated = relocateInstructions(tempDataPtr + opnum, func, off);
+		// Move the prologue, and fix whatever is not PIC
+		uint8_t *prologue = tempDataPtr + opnum;
+		size_t prologueSize = tempDataSize - opnum - LongJump - 1;
+		size_t moved = Relocation::moveInstructions<sizeof(void *) == sizeof(uint64_t)>(prologue, prologueSize,
+			reinterpret_cast<uintptr_t>(prologue), reinterpret_cast<uint8_t *>(func), func, off, Disassembler::hde_disasm);
+
+		// This memory will be used for the next function, where the leftovers could be mistaken for a jump
+		if (!moved)
+			memset(tempDataPtr, 0, tempDataSize);
 
 		MachInfo::setKernelWriting(false, kernelWriteLock);
 
-		if (!relocated) {
+		if (!moved) {
 			SYSLOG("patcher", "cannot move the prologue at " PRIKADDR, CASTKADDR(func));
 			code = Error::DisasmFailure;
 			return 0;
 		}
 
-		tempExecutableMemoryOff = newOff;
+		tempExecutableMemoryOff += opnum + moved + LongJump;
 
 		// Clear previous error to not rely on the user
 		clearError();
 
 		// Add a jump, this one type is honestly irrelevant to us, thus auto.
-		routeFunctionInternal(reinterpret_cast<mach_vm_address_t>(tempDataPtr+opnum+off), func+off, false, true, false);
+		routeFunctionInternal(reinterpret_cast<mach_vm_address_t>(prologue + moved), func+off, false, true, false);
 
 		if (getError() == Error::NoError) {
 			return reinterpret_cast<mach_vm_address_t>(tempDataPtr);

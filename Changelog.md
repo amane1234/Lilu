@@ -7,6 +7,7 @@ Lilu Changelog
 - Switched the 32-bit build to the Rust Mach-O, LZVN, and LZSS code, removed the C/C++ version and `LILU_RUST` option
 - Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `tzcnt`, `lzcnt`, and 32-bit addressing
 - Fixed function routing with relative instructions in the prologue
+- Fixed function routing with short jumps in the prologue, which failed e.g. for `IOPMrootDomain::setMaintenanceWakeCalendar` on macOS 26 and caused kernel panics on sleep with HibernationFixup
 - Fixed missing notifications for kexts loaded or requested along with already loaded kexts
 - Fixed kext loading failures due to unrelated earlier patcher errors
 - Fixed kernel panic when kernel patcher initialisation is retried
