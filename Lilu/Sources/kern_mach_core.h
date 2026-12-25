@@ -4,7 +4,8 @@
 //
 //  The parts of MachInfo (kern_mach.cpp) that read a Mach-O image: the fat header check, the load commands
 //  that locate __TEXT, __LINKEDIT and the symbol table, the LC_UUID command, section lookup and symbol lookup.
-//  They work on a buffer and numbers only and are implemented in Rust (LiluMachCoreRust/src/lib.rs);
+//  They work on a buffer and numbers only and are implemented in Rust (LiluMachCoreRust/src/lib.rs) for both x86_64
+//  and i386. is64 selects the structures of 64-bit or of 32-bit images;
 //  Tests/MachReference.hpp holds the code they replaced and Tests/MachDiff.cpp compares the two.
 //
 //  Everything in the image is untrusted: a load command is read only after a check that it lies in the
@@ -32,7 +33,7 @@ extern "C" {
 int lilu_mach_classify_header(const uint8_t* buffer, size_t header_size, int64_t off, uint32_t native_magic,
                               int32_t native_cpu, uint32_t compression_magic, uint32_t* slice_offset);
 
-/* The fields that processMachHeader() takes from the load commands of a 64-bit header. A field is only valid
+/* The fields that processMachHeader() takes from the load commands. A field is only valid
  * when its have_ flag is set; when several commands of a kind exist the last one counts. */
 typedef struct {
     uint8_t have_text;      /* __TEXT: disk_text_addr */
@@ -43,22 +44,24 @@ typedef struct {
     uint32_t symboltable_nr_symbols;
     uint32_t stringtable_fileoff;
     uint32_t stringtable_size;
+    uint32_t reserved2;     /* uint64_t is aligned to 4 bytes on i386, keep the layout the same */
     uint64_t disk_text_addr;
     uint64_t sym_fileoff;
     uint64_t sym_size;
 } lilu_mach_header_info;
 
-/* Returns false when the walk stopped at a malformed command; what was found before it is in *info. */
-bool lilu_mach_process_header(const uint8_t* header, size_t header_size, lilu_mach_header_info* info);
+/* A 32-bit MH_OBJECT has no __LINKEDIT, its symbol and string tables are reported as one.
+ * Returns false when the walk stopped at a malformed command; what was found before it is in *info. */
+bool lilu_mach_process_header(const uint8_t* header, size_t header_size, bool is64, lilu_mach_header_info* info);
 
-/* The 16 bytes of the LC_UUID command of a 64-bit header, or NULL */
-const uint8_t* lilu_mach_find_uuid(const uint8_t* header, size_t header_size);
+/* The 16 bytes of the LC_UUID command of a header, or NULL */
+const uint8_t* lilu_mach_find_uuid(const uint8_t* header, size_t header_size, bool is64);
 
 /* The symbol with the given name in the symbol buffer (a copy of __LINKEDIT that starts at file offset
  * sym_fileoff and is sym_size bytes long): its n_value, without any slide. false when not found. Undefined
  * symbols without a value are only references to other binaries and are not found. */
 bool lilu_mach_solve_symbol(const uint8_t* sym_buf, size_t sym_size, uint64_t sym_fileoff, uint32_t symtab_fileoff,
-                            uint32_t nr_symbols, uint32_t strtab_fileoff, const char* symbol, uint64_t* value);
+                            uint32_t nr_symbols, uint32_t strtab_fileoff, bool is64, const char* symbol, uint64_t* value);
 
 typedef struct {
     uint8_t found;

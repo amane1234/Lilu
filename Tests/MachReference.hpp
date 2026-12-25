@@ -19,6 +19,22 @@
 
 namespace ref {
 
+// what kern_mach.hpp called native: the 64-bit structures on x86_64, the 32-bit ones on i386
+struct Native64 {
+    typedef struct mach_header_64 mach_header_native;
+    typedef struct segment_command_64 segment_command_native;
+    typedef struct nlist_64 nlist_native;
+    static const uint32_t SegmentTypeNative = LC_SEGMENT_64;
+    static const bool is64 = true;
+};
+struct Native32 {
+    typedef struct mach_header mach_header_native;
+    typedef struct segment_command segment_command_native;
+    typedef struct nlist nlist_native;
+    static const uint32_t SegmentTypeNative = LC_SEGMENT;
+    static const bool is64 = false;
+};
+
 typedef uint64_t vm_address_t;
 typedef uint64_t mach_vm_address_t;
 typedef int32_t cpu_type_t;
@@ -80,6 +96,7 @@ static Classified classify(uint8_t *buffer, off_t off, uint32_t MachMagicNative,
 
 // ---- MachInfo::processMachHeader() ----
 
+template <typename N>
 struct Ref {
     mach_vm_address_t disk_text_addr = 0;
     uint64_t sym_fileoff = 0;
@@ -93,8 +110,8 @@ struct Ref {
     mach_vm_address_t kaslr_slide = 0;
 
     void processMachHeader(void *header) {
-        auto mh = static_cast<mach_header_64 *>(header);
-        size_t headerSize = sizeof(mach_header_64);
+        auto mh = static_cast<typename N::mach_header_native *>(header);
+        size_t headerSize = sizeof(typename N::mach_header_native);
 
         // point to the first load command
         auto addr    = static_cast<uint8_t *>(header) + headerSize;
@@ -112,8 +129,8 @@ struct Ref {
                 return;
             }
 
-            if (loadCmd->cmd == LC_SEGMENT_64) {
-                auto segCmd = reinterpret_cast<segment_command_64 *>(loadCmd);
+            if (loadCmd->cmd == N::SegmentTypeNative) {
+                auto segCmd = reinterpret_cast<typename N::segment_command_native *>(loadCmd);
                 // use this one to retrieve the original vm address of __TEXT so we can compute kernel aslr slide
                 if (!strncmp(segCmd->segname, "__TEXT", sizeof(segCmd->segname))) {
                     disk_text_addr = segCmd->vmaddr;
@@ -133,6 +150,17 @@ struct Ref {
             if (loadCmd->cmdsize == 0) break;
             addr += loadCmd->cmdsize;
         }
+
+        // 32-bit MH_OBJECT does not have a __LINKEDIT segment for symbols
+        if (!N::is64 && mh->filetype == MH_OBJECT && symboltable_fileoff && !sym_fileoff) {
+            if (symboltable_fileoff < stringtable_fileoff) {
+                sym_fileoff = symboltable_fileoff;
+                sym_size = (stringtable_fileoff - symboltable_fileoff) + stringtable_size;
+            } else {
+                sym_fileoff = stringtable_fileoff;
+                sym_size = (symboltable_fileoff - stringtable_fileoff) + (symboltable_nr_symbols * sizeof(typename N::nlist_native));
+            }
+        }
     }
 
     mach_vm_address_t solveSymbol(const char *symbol) {
@@ -148,7 +176,7 @@ struct Ref {
             return 0;
         }
 
-        auto nlist = reinterpret_cast<nlist_64 *>(sym_buf + (symboltable_fileoff - sym_fileoff));
+        auto nlist = reinterpret_cast<typename N::nlist_native *>(sym_buf + (symboltable_fileoff - sym_fileoff));
         auto strlist = reinterpret_cast<char *>(sym_buf + (stringtable_fileoff - sym_fileoff));
         auto endaddr = sym_buf + sym_size;
 
@@ -175,11 +203,12 @@ struct Ref {
 
 // ---- MachInfo::getUUID() ----
 
+template <typename N>
 static uint64_t *getUUID(void *header) {
     if (!header) return nullptr;
 
-    auto mh = static_cast<mach_header_64 *>(header);
-    size_t size = sizeof(mach_header_64);
+    auto mh = static_cast<typename N::mach_header_native *>(header);
+    size_t size = sizeof(typename N::mach_header_native);
 
     auto *addr = static_cast<uint8_t *>(header) + size;
     auto endaddr = static_cast<uint8_t *>(header) + HeaderSize;

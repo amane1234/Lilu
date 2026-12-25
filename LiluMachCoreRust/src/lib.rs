@@ -3,9 +3,13 @@
 //! ABI of kern_compression_core.h). `no_std`, no allocation, no globals; the object needs nothing from the kernel
 //! except memcmp/memset/memcpy. `panic=abort` with a trapping panic handler.
 //!
+//! This is the only implementation: the kext links it for x86_64 and for i386. The structures that depend on the
+//! word size of the image are selected with `is64`, so that a 64-bit host can test the 32-bit ones too.
+//!
 //! The image is untrusted. Every field is read with `read_unaligned` and only after the structure that holds it was
 //! checked to lie inside the buffer. Alignment checks of the C++ (isAligned on the address of a load command) are
-//! kept: they look at the real address, not at an offset.
+//! kept: they look at the real address, not at an offset. Positions are offsets into the buffer and are compared as
+//! what is left of it, never as a sum of addresses: these overflow in the 32-bit kernel.
 //!
 //! Differences from the C++ that this port was written to have (each is a case the C++ read memory it should
 //! not, or looped without progress); tests/MachDiff.cpp classifies them and requires the same result everywhere else:
@@ -79,23 +83,26 @@ const SECTION: usize = 68;
 const SECTION_64: usize = 80;
 const SYMTAB_COMMAND: usize = 24;
 const UUID_COMMAND: usize = 24;
+const NLIST: usize = 12;
 const NLIST_64: usize = 16;
+const MH_OBJECT: u32 = 0x1;
 const N_STAB: u8 = 0xe0;
 const N_TYPE: u8 = 0x0e;
 const N_UNDF: u8 = 0x00;
 
 /// the header of an image is read as a buffer of this size (MachInfo::HeaderSize), a fat header must fit it
+const FILETYPE_OFFSET: usize = 12;
 const NCMDS_OFFSET: usize = 16;
 
 #[cfg(not(any(test, fuzzing)))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     // Nothing above should panic. Should one slip in, trap (a kernel panic with a fault address) instead of hanging.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         core::arch::asm!("ud2", options(noreturn))
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     loop {}
 }
 
@@ -110,6 +117,22 @@ unsafe fn rd32(base: *const u8, off: usize) -> u32 {
 #[inline(always)]
 unsafe fn rd64(base: *const u8, off: usize) -> u64 {
     read_unaligned(base.add(off) as *const u64)
+}
+
+/// The word of the image: 64 bits, or 32 bits extended to 64
+#[inline(always)]
+unsafe fn rdword(base: *const u8, off: usize, is64: bool) -> u64 {
+    if is64 {
+        rd64(base, off)
+    } else {
+        rd32(base, off) as u64
+    }
+}
+
+/// Whether len bytes at off lie in a buffer of size bytes
+#[inline(always)]
+fn fits(size: usize, off: usize, len: usize) -> bool {
+    off <= size && len <= size - off
 }
 
 /// isAligned(load_command *): the address, not the offset
@@ -202,6 +225,8 @@ pub struct lilu_mach_header_info {
     pub symboltable_nr_symbols: u32,
     pub stringtable_fileoff: u32,
     pub stringtable_size: u32,
+    /// u64 is aligned to 4 bytes on i386, this makes the layout the same everywhere
+    pub reserved2: u32,
     pub disk_text_addr: u64,
     pub sym_fileoff: u64,
     pub sym_size: u64,
@@ -209,61 +234,54 @@ pub struct lilu_mach_header_info {
 
 const _: () = assert!(core::mem::size_of::<lilu_mach_header_info>() == 48);
 
-/// Walks the load commands of a 64-bit header in a buffer of header_size bytes. The command at `addr` has
-/// passed the checks of the C++ (aligned, its 8 byte header and cmdsize inside the buffer); the caller does what it
-/// wants with it. Returns false at the first command that fails them.
-unsafe fn walk_commands(header: *const u8, header_size: usize, mut visit: impl FnMut(*const u8, u32, u32) -> bool) -> bool {
-    if header_size < MACH_HEADER_64 {
+/// Walks the load commands of a header in a buffer of header_size bytes. The command at the offset given to `visit`
+/// has passed the checks of the C++ (aligned, its 8 byte header and cmdsize inside the buffer); the caller does what
+/// it wants with it. Returns false at the first command that fails them.
+unsafe fn walk_commands(header: *const u8, header_size: usize, is64: bool, mut visit: impl FnMut(usize, u32) -> bool) -> bool {
+    let mut off = if is64 { MACH_HEADER_64 } else { MACH_HEADER };
+    if header_size < off {
         return false;
     }
-    let ncmds = rd32(header, NCMDS_OFFSET);
-    let end = header as usize + header_size;
-    let mut addr = header.add(MACH_HEADER_64);
-    for _ in 0..ncmds {
-        if !aligned4(addr) {
+    for _ in 0..rd32(header, NCMDS_OFFSET) {
+        if !aligned4(header.add(off)) || !fits(header_size, off, LOAD_COMMAND) {
             return false;
         }
-        let a = addr as usize;
-        if a + LOAD_COMMAND > end {
-            return false;
-        }
-        let cmd = rd32(addr, 0);
-        let cmdsize = rd32(addr, 4);
-        if a + cmdsize as usize > end {
-            return false;
-        }
-        if !visit(addr, cmd, cmdsize) {
+        let cmd = rd32(header, off);
+        let cmdsize = rd32(header, off + 4) as usize;
+        if !fits(header_size, off, cmdsize) || !visit(off, cmd) {
             return false;
         }
         if cmdsize == 0 {
             // the same command again ncmds times would change nothing
             break;
         }
-        addr = addr.add(cmdsize as usize);
+        off += cmdsize;
     }
     true
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lilu_mach_process_header(header: *const u8, header_size: usize, info: *mut lilu_mach_header_info) -> bool {
-    let end = header as usize + header_size;
+pub unsafe extern "C" fn lilu_mach_process_header(header: *const u8, header_size: usize, is64: bool, info: *mut lilu_mach_header_info) -> bool {
     let info = &mut *info;
-    walk_commands(header, header_size, |addr, cmd, _| {
-        let a = addr as usize;
-        if cmd == LC_SEGMENT_64 {
-            if a + SEGMENT_COMMAND_64 > end {
+    let (segment, segment_size) = if is64 { (LC_SEGMENT_64, SEGMENT_COMMAND_64) } else { (LC_SEGMENT, SEGMENT_COMMAND) };
+    // offsets of vmaddr, fileoff and filesize
+    let (vmaddr, fileoff, filesize) = if is64 { (24, 40, 48) } else { (24, 32, 36) };
+    let complete = walk_commands(header, header_size, is64, |off, cmd| {
+        let addr = header.add(off);
+        if cmd == segment {
+            if !fits(header_size, off, segment_size) {
                 return false;
             }
             if name16_eq(addr.add(8), b"__TEXT\0".as_ptr() as *const c_char) {
                 info.have_text = 1;
-                info.disk_text_addr = rd64(addr, 24);
+                info.disk_text_addr = rdword(addr, vmaddr, is64);
             } else if name16_eq(addr.add(8), b"__LINKEDIT\0".as_ptr() as *const c_char) {
                 info.have_linkedit = 1;
-                info.sym_fileoff = rd64(addr, 40);
-                info.sym_size = rd64(addr, 48);
+                info.sym_fileoff = rdword(addr, fileoff, is64);
+                info.sym_size = rdword(addr, filesize, is64);
             }
         } else if cmd == LC_SYMTAB {
-            if a + SYMTAB_COMMAND > end {
+            if !fits(header_size, off, SYMTAB_COMMAND) {
                 return false;
             }
             info.have_symtab = 1;
@@ -273,23 +291,35 @@ pub unsafe extern "C" fn lilu_mach_process_header(header: *const u8, header_size
             info.stringtable_size = rd32(addr, 20);
         }
         true
-    })
+    });
+
+    // A 32-bit MH_OBJECT (a kext) has no __LINKEDIT: take the area that holds the symbol and the string tables
+    if complete && !is64 && rd32(header, FILETYPE_OFFSET) == MH_OBJECT && info.symboltable_fileoff != 0 && info.sym_fileoff == 0 {
+        let (sym, strings) = (info.symboltable_fileoff as u64, info.stringtable_fileoff as u64);
+        info.have_linkedit = 1;
+        if sym < strings {
+            info.sym_fileoff = sym;
+            info.sym_size = strings - sym + info.stringtable_size as u64;
+        } else {
+            info.sym_fileoff = strings;
+            info.sym_size = sym - strings + info.symboltable_nr_symbols as u64 * NLIST as u64;
+        }
+    }
+    complete
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lilu_mach_find_uuid(header: *const u8, header_size: usize) -> *const u8 {
+pub unsafe extern "C" fn lilu_mach_find_uuid(header: *const u8, header_size: usize, is64: bool) -> *const u8 {
     if header.is_null() {
         return core::ptr::null();
     }
-    let end = header as usize + header_size;
     let mut found: *const u8 = core::ptr::null();
     // the walk reports a malformed command as false; a UUID found before it is returned, as before
-    let _ = walk_commands(header, header_size, |addr, cmd, _| {
+    let _ = walk_commands(header, header_size, is64, |off, cmd| {
         if cmd == LC_UUID {
-            if addr as usize + UUID_COMMAND > end {
-                return false;
+            if fits(header_size, off, UUID_COMMAND) {
+                found = header.add(off + 8);
             }
-            found = addr.add(8);
             return false;
         }
         true
@@ -305,6 +335,7 @@ pub unsafe extern "C" fn lilu_mach_solve_symbol(
     symtab_fileoff: u32,
     nr_symbols: u32,
     strtab_fileoff: u32,
+    is64: bool,
     symbol: *const c_char,
     value: *mut u64,
 ) -> bool {
@@ -318,14 +349,15 @@ pub unsafe extern "C" fn lilu_mach_solve_symbol(
     let nlist_off = (symtab_fileoff as u64).wrapping_sub(sym_fileoff);
     let str_off = (strtab_fileoff as u64).wrapping_sub(sym_fileoff);
     let size = sym_size as u64;
+    let nlist_size = if is64 { NLIST_64 as u64 } else { NLIST as u64 };
     if nlist_off > u64::MAX - size.max(1) || str_off > u64::MAX - size.max(1) {
         return false;
     }
 
     for i in 0..nr_symbols as u64 {
         // the C++ stops at the first symbol table entry that does not fit in the buffer
-        let entry = match nlist_off.checked_add(i * NLIST_64 as u64) {
-            Some(e) if e.checked_add(NLIST_64 as u64).map_or(false, |end| end <= size) => e,
+        let entry = match nlist_off.checked_add(i * nlist_size) {
+            Some(e) if e.checked_add(nlist_size).is_some_and(|end| end <= size) => e,
             _ => return false,
         };
         let nlist = sym_buf.add(entry as usize);
@@ -335,7 +367,7 @@ pub unsafe extern "C" fn lilu_mach_solve_symbol(
             continue;
         }
         // an undefined symbol is only a reference to another binary and has no address here
-        if n_type & N_TYPE == N_UNDF && rd64(nlist, 8) == 0 {
+        if n_type & N_TYPE == N_UNDF && rdword(nlist, 8, is64) == 0 {
             continue;
         }
         // compare with the NUL terminated name; the string, NUL included, has to lie in the buffer
@@ -354,7 +386,7 @@ pub unsafe extern "C" fn lilu_mach_solve_symbol(
                 break;
             }
             if b == 0 {
-                *value = rd64(nlist, 8);
+                *value = rdword(nlist, 8, is64);
                 return true;
             }
             j += 1;
@@ -438,72 +470,42 @@ unsafe fn find_section(
         return; // not a Mach-O image
     };
 
-    let ncmds = rd32(ptr, NCMDS_OFFSET);
-    let end = ptr as usize + source_size;
-    let mut cmd = ptr.add(cmd_start);
-
-    for _ in 0..ncmds {
-        if !aligned4(cmd) {
+    let mut at = cmd_start;
+    for _ in 0..rd32(ptr, NCMDS_OFFSET) {
+        let cmd = ptr.add(at);
+        if !aligned4(cmd) || !fits(source_size, at, LOAD_COMMAND) {
             return;
         }
-        let c = cmd as usize;
-        if c + LOAD_COMMAND > end {
-            return;
-        }
-        let cmdsize = rd32(cmd, 4);
-        if c + cmdsize as usize > end {
-            return;
-        }
-
         let kind = rd32(cmd, 0);
-        if kind == LC_SEGMENT {
-            if c + SEGMENT_COMMAND > end {
+        let cmdsize = rd32(cmd, 4) as usize;
+        if !fits(source_size, at, cmdsize) {
+            return;
+        }
+
+        if kind == LC_SEGMENT || kind == LC_SEGMENT_64 {
+            // sizes of the structures, then offsets of nsects in the command and of size and offset in a section
+            let is64 = kind == LC_SEGMENT_64;
+            let (command, section, nsects_at, size_at, offset_at) =
+                if is64 { (SEGMENT_COMMAND_64, SECTION_64, 64, 40, 48) } else { (SEGMENT_COMMAND, SECTION, 48, 36, 40) };
+            if !fits(source_size, at, command) {
                 return;
             }
             if name16_eq(cmd.add(8), segment_name) {
-                let nsects = rd32(cmd, 48) as u64;
-                let sect0 = c + SEGMENT_COMMAND;
-                if sect0 as u64 + SECTION as u64 * nsects > end as u64 {
+                let nsects = rd32(cmd, nsects_at);
+                if nsects as u64 * section as u64 > (source_size - at - command) as u64 {
                     return;
                 }
                 for s in 0..nsects as usize {
-                    let sect = cmd.add(SEGMENT_COMMAND + s * SECTION);
+                    let sect = cmd.add(command + s * section);
                     if name16_eq(sect, section_name) {
-                        let offset = rd32(sect, 40) as u64;
-                        let size = rd32(sect, 36) as u64;
-                        if offset + size > source_size as u64 {
+                        let offset = rd32(sect, offset_at) as u64;
+                        let size = rdword(sect, size_at, is64);
+                        if offset.checked_add(size).is_none_or(|e| e > source_size as u64) {
                             return;
                         }
                         out.found = 1;
-                        out.vmsegment = rd32(cmd, 24) as u64;
-                        out.vmsection = rd32(sect, 32) as u64;
-                        out.section_offset = offset;
-                        out.section_size = size;
-                        return;
-                    }
-                }
-            }
-        } else if kind == LC_SEGMENT_64 {
-            if c + SEGMENT_COMMAND_64 > end {
-                return;
-            }
-            if name16_eq(cmd.add(8), segment_name) {
-                let nsects = rd32(cmd, 64) as u64;
-                let sect0 = c + SEGMENT_COMMAND_64;
-                if sect0 as u64 + SECTION_64 as u64 * nsects > end as u64 {
-                    return;
-                }
-                for s in 0..nsects as usize {
-                    let sect = cmd.add(SEGMENT_COMMAND_64 + s * SECTION_64);
-                    if name16_eq(sect, section_name) {
-                        let offset = rd32(sect, 48) as u64;
-                        let size = rd64(sect, 40);
-                        if offset.checked_add(size).map_or(true, |e| e > source_size as u64) {
-                            return;
-                        }
-                        out.found = 1;
-                        out.vmsegment = rd64(cmd, 24);
-                        out.vmsection = rd64(sect, 32);
+                        out.vmsegment = rdword(cmd, 24, is64);
+                        out.vmsection = rdword(sect, 32, is64);
                         out.section_offset = offset;
                         out.section_size = size;
                         return;
@@ -515,7 +517,7 @@ unsafe fn find_section(
         if cmdsize == 0 {
             return; // the same command again would give the same answer
         }
-        cmd = cmd.add(cmdsize as usize);
+        at += cmdsize;
     }
 }
 
@@ -585,6 +587,103 @@ mod tests {
             // a segment end before the last section's end: no wrap
             assert!(lilu_mach_address_slots(0x1000, 0x100, 0x1200, 0x9000, 0x100, 0x1000, 0x2000, &mut a, &mut b));
             assert_eq!((a, b), (0x1120, 0x1200));
+        }
+    }
+
+    fn put32(v: &mut [u8], off: usize, x: u32) {
+        v[off..off + 4].copy_from_slice(&x.to_ne_bytes());
+    }
+
+    #[repr(align(16))]
+    struct Image([u8; HEADER_SIZE]);
+
+    fn info() -> lilu_mach_header_info {
+        unsafe { core::mem::zeroed() }
+    }
+
+    /// A 32-bit header with one unnamed segment that has a __text section, a symbol table and a UUID
+    fn image32(filetype: u32) -> Image {
+        let mut v = Image([0; HEADER_SIZE]);
+        let b = &mut v.0;
+        for (i, x) in [MH_MAGIC, 7, 3, filetype, 3, 0, 0].iter().enumerate() {
+            put32(b, i * 4, *x);
+        }
+        let seg = MACH_HEADER;
+        put32(b, seg, LC_SEGMENT);
+        put32(b, seg + 4, (SEGMENT_COMMAND + SECTION) as u32);
+        put32(b, seg + 24, 0x1000); // vmaddr
+        put32(b, seg + 48, 1); // nsects
+        let sect = seg + SEGMENT_COMMAND;
+        b[sect..sect + 6].copy_from_slice(b"__text");
+        put32(b, sect + 32, 0x1100);
+        put32(b, sect + 36, 0x40);
+        put32(b, sect + 40, 0x200);
+        let sym = sect + SECTION;
+        for (i, x) in [LC_SYMTAB, SYMTAB_COMMAND as u32, 0x400, 2, 0x418, 0x20].iter().enumerate() {
+            put32(b, sym + i * 4, *x);
+        }
+        let uuid = sym + SYMTAB_COMMAND;
+        put32(b, uuid, LC_UUID);
+        put32(b, uuid + 4, UUID_COMMAND as u32);
+        b[uuid + 8..uuid + 24].fill(0xab);
+        // undefined "_foo", then a defined one
+        b[0x400 + 4] = 0x01;
+        b[0x40c + 4] = 0x0f;
+        put32(b, 0x40c + 8, 0x1234);
+        b[0x418..0x41c].copy_from_slice(b"_foo");
+        v
+    }
+
+    #[test]
+    fn image_32bit() {
+        let img = image32(MH_OBJECT);
+        let p = img.0.as_ptr();
+        unsafe {
+            let mut i = info();
+            assert!(lilu_mach_process_header(p, HEADER_SIZE, false, &mut i));
+            assert_eq!((i.have_linkedit, i.sym_fileoff, i.sym_size), (1, 0x400, 0x38));
+            assert_eq!((i.symboltable_nr_symbols, i.stringtable_fileoff), (2, 0x418));
+
+            let mut value = 0;
+            let name = b"_foo\0".as_ptr() as *const c_char;
+            assert!(lilu_mach_solve_symbol(p.add(0x400), 0x38, 0x400, 0x400, 2, 0x418, false, name, &mut value));
+            assert_eq!(value, 0x1234);
+            assert!(!lilu_mach_solve_symbol(p.add(0x400), 0x38, 0x400, 0x400, 1, 0x418, false, name, &mut value));
+
+            let uuid = lilu_mach_find_uuid(p, HEADER_SIZE, false);
+            assert!(!uuid.is_null() && *uuid == 0xab && *uuid.add(15) == 0xab);
+
+            let mut s: lilu_mach_section = core::mem::zeroed();
+            let (seg, sect) = (b"\0".as_ptr() as *const c_char, b"__text\0".as_ptr() as *const c_char);
+            lilu_mach_find_section_bounds(p, HEADER_SIZE, seg, sect, 0, &mut s);
+            assert_eq!((s.found, s.vmsegment, s.vmsection, s.section_offset, s.section_size), (1, 0x1000, 0x1100, 0x200, 0x40));
+
+            // only an object file goes without __LINKEDIT
+            let exec = image32(2);
+            let mut i = info();
+            assert!(lilu_mach_process_header(exec.0.as_ptr(), HEADER_SIZE, false, &mut i));
+            assert_eq!((i.have_linkedit, i.have_symtab), (0, 1));
+        }
+    }
+
+    /// Sizes that overflow a 32-bit address when added to it
+    #[test]
+    fn huge_sizes() {
+        unsafe {
+            let name = b"\0".as_ptr() as *const c_char;
+            let sect = b"__text\0".as_ptr() as *const c_char;
+            let seg = MACH_HEADER;
+            for (at, x) in [(seg + 4, 0xffff_fffc), (seg + 48, 0xffff_ffff), (seg + SEGMENT_COMMAND + 36, 0xffff_fff0), (seg + SEGMENT_COMMAND + 40, 0xffff_fff0)] {
+                let mut img = image32(MH_OBJECT);
+                put32(&mut img.0, at, x);
+                let mut s: lilu_mach_section = core::mem::zeroed();
+                lilu_mach_find_section_bounds(img.0.as_ptr(), HEADER_SIZE, name, sect, 0, &mut s);
+                assert_eq!(s.found, 0, "{at}");
+            }
+            let mut img = image32(MH_OBJECT);
+            put32(&mut img.0, seg + 4, 0xffff_fffc);
+            assert!(!lilu_mach_process_header(img.0.as_ptr(), HEADER_SIZE, false, &mut info()));
+            assert!(lilu_mach_find_uuid(img.0.as_ptr(), HEADER_SIZE, false).is_null());
         }
     }
 

@@ -18,9 +18,8 @@ Several existing plugins possibly with code samples are available on [known plug
 To compile a plugin copy the debug version of Lilu.kext into its directory.
 
 #### Building
-The 64-bit (x86_64) build uses the Rust implementation in `LiluMachCoreRust` (Mach-O reading, LZVN and LZSS decoding) by default; the 32-bit (ACID32) slice uses the C/C++ code.  
-This needs [Rust](https://rustup.rs) with the `x86_64-apple-darwin` target (the build adds it with `rustup` when missing).  
-To build without Rust, use the C/C++ code for x86_64 too: `xcodebuild -configuration Release LILU_RUST=NO`.  
+Mach-O reading and LZVN and LZSS decoding are implemented in Rust (`LiluMachCoreRust`) for both x86_64 and 32-bit (ACID32).  
+This needs [Rust](https://rustup.rs). The build adds what is missing with `rustup`: the `x86_64-apple-darwin` target, and the `rust-src` component for the 32-bit slice.  
 Host tests of the Rust code against the C/C++ it replaced: `make -C Tests test-rust`.  
 Host tests of the instruction length disassembler: `make -C Tests test-hde`.
 

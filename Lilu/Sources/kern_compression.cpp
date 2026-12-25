@@ -15,14 +15,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#include <lzvn.h>
-
-#if defined(__LP64__) && !defined(LILU_RUST_NO)
-// the LZVN and LZSS decoders are implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build, and a build
-// with LILU_RUST=NO, keep the C below
-#define LILU_COMPRESSION_RUST 1
+// the LZVN and LZSS decoders are implemented in Rust (LiluMachCoreRust)
 #include "kern_compression_core.h"
-#endif
 
 //
 // Zlib compression
@@ -89,49 +83,6 @@ struct encode_state {
 	 */
 	int match_position, match_length;
 };
-
-#if !defined(LILU_COMPRESSION_RUST)
-static size_t decompress_lzss(uint8_t *dst, uint32_t dstlen, const uint8_t *src, uint32_t srclen) {
-	/* ring buffer of size N, with extra F-1 bytes to aid string comparison */
-	uint8_t text_buf[RBSIZE + UPLIM - 1];
-	uint8_t *dststart = dst;
-	const uint8_t *dstend = dst + dstlen;
-	const uint8_t *srcend = src + srclen;
-	int  i, j, k, r, c;
-	unsigned int flags;
-
-	dst = dststart;
-	memset(text_buf, ' ', RBSIZE - UPLIM);
-	memset(text_buf + RBSIZE - UPLIM, 0, UPLIM);
-	r = RBSIZE - UPLIM;
-	flags = 0;
-	for ( ; ; ) {
-		if (((flags >>= 1) & 0x100) == 0) {
-			if (src < srcend) c = *src++; else break;
-			flags = c | 0xFF00;  /* uses higher byte cleverly */
-		}   /* to count eight */
-		if (flags & 1) {
-			if (src < srcend) c = *src++; else break;
-			if (dst < dstend) *dst++ = c; else break;
-			text_buf[r++] = c;
-			r &= (RBSIZE - 1);
-		} else {
-			if (src < srcend) i = *src++; else break;
-			if (src < srcend) j = *src++; else break;
-			i |= ((j & 0xF0) << 4);
-			j  =  (j & 0x0F) + THRESHOLD;
-			for (k = 0; k <= j; k++) {
-				c = text_buf[(i + k) & (RBSIZE - 1)];
-				if (dst < dstend) *dst++ = c; else break;
-				text_buf[r++] = c;
-				r &= (RBSIZE - 1);
-			}
-		}
-	}
-
-	return dst - dststart;
-}
-#endif /* !LILU_COMPRESSION_RUST */
 
 /*
  * initialize state, mostly the trees
@@ -371,18 +322,10 @@ static uint8_t *decompressInternal(uint32_t compression, uint32_t *dstlen, const
 		bool decoded = true;
 		switch (compression) {
 			case Compression::ModeLZSS:
-#if defined(LILU_COMPRESSION_RUST)
 				size = lilu_lzss_decode(decompressedBuf, *dstlen, src, srclen);
-#else
-				size = decompress_lzss(decompressedBuf, *dstlen, src, srclen);
-#endif
 				break;
 			case Compression::ModeLZVN:
-#if defined(LILU_COMPRESSION_RUST)
 				size = lilu_lzvn_decode(decompressedBuf, *dstlen, src, srclen);
-#else
-				size = lzvn_decode_buffer(decompressedBuf, *dstlen, src, srclen);
-#endif
 				break;
 			case Compression::ModeZLIB:
 				decoded = decompress_zlib(decompressedBuf, *dstlen, src, srclen, size);

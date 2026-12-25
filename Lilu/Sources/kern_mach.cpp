@@ -11,12 +11,8 @@
 #include <Headers/kern_compat.hpp>
 #include <PrivateHeaders/kern_config.hpp>
 #include <Headers/kern_mach.hpp>
-#if defined(__LP64__) && !defined(LILU_RUST_NO)
-// the Mach-O reading is implemented in Rust (LiluMachCoreRust); the 32-bit (ACID32) build, and a build with
-// LILU_RUST=NO, keep the C++ below
-#define LILU_MACH_RUST 1
+// the Mach-O reading is implemented in Rust (LiluMachCoreRust)
 #include "kern_mach_core.h"
-#endif
 #ifdef LILU_COMPRESSION_SUPPORT
 #include <Headers/kern_compression.hpp>
 #endif /* LILU_COMPRESSION_SUPPORT */
@@ -37,6 +33,14 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
+
+/**
+ *  Kernel and kexts are of the same word size as we are
+ */
+static constexpr bool Image64 {sizeof(void *) == sizeof(uint64_t)};
+
+// The structures are shared with Rust, whichever alignment uint64_t has
+static_assert(sizeof(lilu_mach_header_info) == 48 && sizeof(lilu_mach_section) == 40, "Rust ABI mismatch");
 
 /**
  *  Check that size bytes at ptr do not go past end. Unlike a comparison of ptr + size, this cannot overflow.
@@ -358,7 +362,6 @@ kern_return_t MachInfo::setKernelWriting(bool enable, IOSimpleLock *lock) {
 	return res;
 }
 
-#if defined(LILU_MACH_RUST)
 mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 	if (!sym_buf) {
 		SYSLOG("mach", "no loaded symbols buffer found");
@@ -377,7 +380,7 @@ mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 
 	// the lookup itself (Rust, kern_mach_core.h) works on the buffer and returns the value without the slide
 	uint64_t value = 0;
-	if (lilu_mach_solve_symbol(sym_buf, sym_size, sym_fileoff, symboltable_fileoff, symboltable_nr_symbols, stringtable_fileoff, symbol, &value)) {
+	if (lilu_mach_solve_symbol(sym_buf, sym_size, sym_fileoff, symboltable_fileoff, symboltable_nr_symbols, stringtable_fileoff, Image64, symbol, &value)) {
 		DBGLOG("mach", "found symbol %s at 0x%llx (non-aslr 0x%llx)", symbol, value + kaslr_slide, value);
 		// the symbol values are without kernel ASLR so we need to add it
 		return value + kaslr_slide;
@@ -385,64 +388,6 @@ mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 
 	return 0;
 }
-#else
-mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
-	if (!sym_buf) {
-		SYSLOG("mach", "no loaded symbols buffer found");
-		return 0;
-	}
-
-	if (!symboltable_fileoff) {
-		SYSLOG("mach", "no symtable offsets found");
-		return 0;
-	}
-
-	if (!kaslr_slide_set) {
-		SYSLOG("mach", "no slide is present");
-		return 0;
-	}
-
-	// symbols and strings offsets into LINKEDIT
-	// we just read the __LINKEDIT but fileoff values are relative to the full Mach-O
-	// subtract the base of LINKEDIT to fix the value into our buffer
-	//
-	// 32-bit MH_OBJECT does not have __LINKEDIT
-	auto nlist = reinterpret_cast<nlist_native *>(sym_buf + (symboltable_fileoff - sym_fileoff));
-	auto strlist = reinterpret_cast<char *>(sym_buf + (stringtable_fileoff - sym_fileoff));
-	auto endaddr = sym_buf + sym_size;
-
-	if (symboltable_fileoff >= sym_fileoff && stringtable_fileoff >= sym_fileoff &&
-		symboltable_fileoff - sym_fileoff <= sym_size && stringtable_fileoff - sym_fileoff <= sym_size) {
-		auto symlen = strlen(symbol) + 1;
-		for (uint32_t i = 0; i < symboltable_nr_symbols; i++, nlist++) {
-			if (fitsBuffer(nlist, sizeof(*nlist), endaddr)) {
-				// an undefined symbol is only a reference to another binary and has no address here
-				if ((nlist->n_type & N_STAB) != 0 || ((nlist->n_type & N_TYPE) == N_UNDF && nlist->n_value == 0))
-					continue;
-				// the string has to be in the buffer with its terminator
-				if (!fitsBuffer(strlist, static_cast<uint64_t>(nlist->n_un.n_strx) + symlen, endaddr))
-					continue;
-				// get the pointer to the symbol entry and extract its symbol string
-				auto symbolStr = strlist + nlist->n_un.n_strx;
-				// find if symbol matches
-				if (!strncmp(symbol, symbolStr, symlen)) {
-					DBGLOG("mach", "found symbol %s at 0x%llx (non-aslr 0x%llx), type %x, sect %x, desc %x", symbol, nlist->n_value + kaslr_slide,
-						   (uint64_t)nlist->n_value, nlist->n_type, nlist->n_sect, nlist->n_desc);
-					// the symbol values are without kernel ASLR so we need to add it
-					return nlist->n_value + kaslr_slide;
-				}
-			} else {
-				SYSLOG("mach", "symbol at %u out of %u exceeds symbol table bounds", i, symboltable_nr_symbols);
-				break;
-			}
-		}
-	} else {
-		SYSLOG("mach", "invalid symbol/string tables point behind symbol table");
-	}
-
-	return 0;
-}
-#endif /* LILU_MACH_RUST */
 
 kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_context_t ctxt, off_t off) {
 	int error = FileIO::readFileData(buffer, off, HeaderSize, vnode, ctxt);
@@ -451,55 +396,29 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 		return KERN_FAILURE;
 	}
 
+#ifdef LILU_COMPRESSION_SUPPORT
+	static constexpr uint32_t CompressionMagic {Compression::Magic};
+#else
+	static constexpr uint32_t CompressionMagic {0};
+#endif /* LILU_COMPRESSION_SUPPORT */
+
 	while (1) {
-		auto magicPtr = reinterpret_cast<uint32_t *>(buffer);
-		if (!isAligned(magicPtr)) {
-			SYSLOG("mach", "invalid mach header positioning");
-			return KERN_FAILURE;
-		}
+		DBGLOG("mach", "readMachHeader got magic %08X", *reinterpret_cast<uint32_t *>(buffer));
 
-		DBGLOG("mach", "readMachHeader got magic %08X", *magicPtr);
-
-		switch (*magicPtr) {
-			case MachMagicNative:
+		uint32_t sliceOffset = 0;
+		switch (lilu_mach_classify_header(buffer, HeaderSize, off, MachMagicNative, MachCpuTypeNative, CompressionMagic, &sliceOffset)) {
+			case LILU_MACH_HEADER_NATIVE:
 				fat_offset = off;
 				return KERN_SUCCESS;
-			case FAT_CIGAM:
-			case FAT_MAGIC: {
-				if (off != 0) {
-					SYSLOG("mach", "fat found a recursion");
+			case LILU_MACH_HEADER_FAT:
+				// offset 0 is the fat header itself and would recurse forever
+				if (sliceOffset == 0) {
+					SYSLOG("mach", "invalid fat slice offset");
 					return KERN_FAILURE;
 				}
-
-				bool swapBytes = *magicPtr == FAT_CIGAM;
-				uint32_t num = reinterpret_cast<fat_header *>(buffer)->nfat_arch;
-				if (swapBytes) num = OSSwapInt32(num);
-				if (static_cast<size_t>(num) * sizeof(fat_arch) > HeaderSize - sizeof(fat_arch)) {
-					SYSLOG("mach", "invalid fat arch count %u", num);
-					return KERN_FAILURE;
-				}
-
-				for (uint32_t i = 0; i < num; i++) {
-					auto arch = reinterpret_cast<fat_arch *>(buffer + i * sizeof(fat_arch) + sizeof(fat_header));
-					cpu_type_t cpu = arch->cputype;
-					if (swapBytes) cpu = OSSwapInt32(cpu);
-					if (cpu == MachCpuTypeNative) {
-						uint32_t offset = arch->offset;
-						if (swapBytes) offset = OSSwapInt32(offset);
-						// offset 0 is the fat header itself and would recurse forever
-						if (offset == 0) {
-							SYSLOG("mach", "invalid fat slice offset");
-							return KERN_FAILURE;
-						}
-						return readMachHeader(buffer, vnode, ctxt, offset);
-					}
-				}
-
-				SYSLOG("mach", "magic failed to find a %s mach", Configuration::currentArch);
-				return KERN_FAILURE;
-			}
+				return readMachHeader(buffer, vnode, ctxt, sliceOffset);
 #ifdef LILU_COMPRESSION_SUPPORT
-			case Compression::Magic: { // comp
+			case LILU_MACH_HEADER_COMPRESSED: {
 				if (file_buf) {
 					SYSLOG("mach", "compressed image found inside of a compressed image");
 				} else if (allow_decompress) {
@@ -537,7 +456,7 @@ kern_return_t MachInfo::readMachHeader(uint8_t *buffer, vnode_t vnode, vfs_conte
 			}
 #endif /* LILU_COMPRESSION_SUPPORT */
 			default:
-				SYSLOG("mach", "read mach has unsupported %X magic", *magicPtr);
+				SYSLOG("mach", "read mach has unsupported %X magic or no %s slice", *reinterpret_cast<uint32_t *>(buffer), Configuration::currentArch);
 				return KERN_FAILURE;
 		}
 	}
@@ -580,7 +499,6 @@ kern_return_t MachInfo::readSymbols(vnode_t vnode, vfs_context_t ctxt) {
 	return KERN_FAILURE;
 }
 
-#if defined(LILU_MACH_RUST)
 void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegment, vm_address_t &vmsection, void *&sectionptr, size_t &sectionSize, const char *segmentName, const char *sectionName, cpu_type_t cpu) {
 	lilu_mach_section sect;
 	lilu_mach_find_section_bounds(static_cast<uint8_t *>(ptr), sourceSize, segmentName, sectionName, cpu, &sect);
@@ -596,148 +514,6 @@ void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vms
 		DBGLOG("mach", "found section %s size %llu in segment %s", sectionName, sect.section_size, segmentName);
 	}
 }
-#else
-void MachInfo::findSectionBounds(void *ptr, size_t sourceSize, vm_address_t &vmsegment, vm_address_t &vmsection, void *&sectionptr, size_t &sectionSize, const char *segmentName, const char *sectionName, cpu_type_t cpu) {
-	vmsegment = vmsection = 0;
-	sectionptr = 0;
-	sectionSize = 0;
-
-	auto header = static_cast<mach_header *>(ptr);
-	auto cmd = static_cast<load_command *>(ptr);
-
-	if (!isAligned(header) || sourceSize < MachInfo::HeaderSize) {
-		SYSLOG("mach", "invalid mach header for section lookup");
-		return;
-	}
-
-	if (header->magic == MH_MAGIC_64) {
-		reinterpret_cast<uintptr_t &>(cmd) += sizeof(mach_header_64);
-	} else if (header->magic == MH_MAGIC) {
-		reinterpret_cast<uintptr_t &>(cmd) += sizeof(mach_header);
-	} else if (header->magic == FAT_CIGAM || header->magic == FAT_MAGIC) {
-		if (cpu == 0) {
-			SYSLOG("mach", "fat recursion in for section lookup");
-			return;
-		}
-
-		fat_header *fheader = static_cast<fat_header *>(ptr);
-		bool swapBytes = header->magic == FAT_CIGAM;
-		uint32_t num = fheader->nfat_arch;
-		if (swapBytes) num = OSSwapInt32(num);
-
-		if (static_cast<uint64_t>(num) * sizeof(fat_arch) > HeaderSize - sizeof(fat_arch)) {
-			SYSLOG("mach", "invalid fat arch count %u for section lookup", num);
-			return;
-		}
-
-		fat_arch *farch = reinterpret_cast<fat_arch *>(reinterpret_cast<uintptr_t>(ptr) + sizeof(fat_header));
-		for (size_t i = 0; i < num; i++, farch++) {
-			cpu_type_t rcpu = farch->cputype;
-			if (swapBytes) rcpu = OSSwapInt32(rcpu);
-			if (rcpu == cpu) {
-				uint32_t off = farch->offset;
-				uint32_t sz  = farch->size;
-				if (swapBytes) {
-					off = OSSwapInt32(off);
-					sz = OSSwapInt32(sz);
-				}
-
-				if (static_cast<uint64_t>(off) + sz > sourceSize) {
-					SYSLOG("mach", "invalid fat offset for section %lu lookup", i);
-					return;
-				}
-
-				findSectionBounds(static_cast<uint8_t *>(ptr) + off, sourceSize - off, vmsegment, vmsection, sectionptr, sectionSize, segmentName, sectionName, 0);
-				break;
-			}
-		}
-		return;
-	} else {
-		SYSLOG("mach", "unknown header magic %X for section lookup", header->magic);
-		return;
-	}
-
-	uint8_t *endaddr = static_cast<uint8_t *>(ptr) + sourceSize;
-
-	for (uint32_t no = 0; no < header->ncmds; no++) {
-		if (!isAligned(cmd)) {
-			SYSLOG("mach", "invalid command %u position for section lookup", no);
-			return;
-		}
-
-		if (!fitsBuffer(cmd, sizeof(load_command), endaddr) || !fitsBuffer(cmd, cmd->cmdsize, endaddr) ||
-			(cmd->cmd == LC_SEGMENT && !fitsBuffer(cmd, sizeof(segment_command), endaddr)) ||
-			(cmd->cmd == LC_SEGMENT_64 && !fitsBuffer(cmd, sizeof(segment_command_64), endaddr))) {
-			SYSLOG("mach", "header command %u exceeds header size for section lookup", no);
-			return;
-		}
-
-		if (cmd->cmd == LC_SEGMENT) {
-			auto scmd = reinterpret_cast<segment_command *>(cmd);
-			if (!strncmp(scmd->segname, segmentName, sizeof(scmd->segname))) {
-				auto sect = reinterpret_cast<section *>(cmd);
-				reinterpret_cast<uintptr_t &>(sect) += sizeof(*scmd);
-
-				if (!fitsBuffer(sect, sizeof(*sect) * static_cast<uint64_t>(scmd->nsects), endaddr)) {
-					SYSLOG("mach", "sections in segment %u exceed header size for section lookup", no);
-					return;
-				}
-
-				for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
-					if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
-						auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-						if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
-							SYSLOG("mach", "found section %s size %u in segment %u is invalid", sectionName, sect->size, sno);
-							return;
-						}
-						vmsegment = scmd->vmaddr;
-						vmsection = sect->addr;
-						sectionptr = sptr;
-						sectionSize = static_cast<size_t>(sect->size);
-						DBGLOG("mach", "found section %s size %u in segment %u", sectionName, sect->size, sno);
-						return;
-					}
-
-					sect++;
-				}
-			}
-		} else if (cmd->cmd == LC_SEGMENT_64) {
-			auto scmd = reinterpret_cast<segment_command_64 *>(cmd);
-			if (!strncmp(scmd->segname, segmentName, sizeof(scmd->segname))) {
-				auto sect = reinterpret_cast<section_64 *>(cmd);
-				reinterpret_cast<uintptr_t &>(sect) += sizeof(*scmd);
-
-				if (!fitsBuffer(sect, sizeof(*sect) * static_cast<uint64_t>(scmd->nsects), endaddr)) {
-					SYSLOG("mach", "sections in segment %u exceed header size for section lookup", no);
-					return;
-				}
-
-				for (uint32_t sno = 0; sno < scmd->nsects; sno++) {
-					if (!strncmp(sect->sectname, sectionName, sizeof(sect->sectname))) {
-						auto sptr = static_cast<uint8_t *>(ptr) + sect->offset;
-						if (sect->offset > sourceSize || sect->size > sourceSize - sect->offset) {
-							SYSLOG("mach", "found section %s size %llu in segment %u is invalid", sectionName, sect->size, sno);
-							return;
-						}
-						vmsegment = (vm_address_t)scmd->vmaddr;
-						vmsection = (vm_address_t)sect->addr;
-						sectionptr = sptr;
-						sectionSize = static_cast<size_t>(sect->size);
-						DBGLOG("mach", "found section %s size %llu in segment %u", sectionName, sect->size, sno);
-						return;
-					}
-
-					sect++;
-				}
-			}
-		}
-
-		// the same command again would give the same answer
-		if (cmd->cmdsize == 0) return;
-		reinterpret_cast<uintptr_t &>(cmd) += cmd->cmdsize;
-	}
-}
-#endif /* LILU_MACH_RUST */
 
 void MachInfo::freeFileBufferResources() {
 	if (file_buf) {
@@ -751,10 +527,9 @@ void MachInfo::freeFileBufferResources() {
 	}
 }
 
-#if defined(LILU_MACH_RUST)
 void MachInfo::processMachHeader(void *header) {
 	lilu_mach_header_info info = {};
-	if (!lilu_mach_process_header(static_cast<uint8_t *>(header), HeaderSize, &info))
+	if (!lilu_mach_process_header(static_cast<uint8_t *>(header), HeaderSize, Image64, &info))
 		SYSLOG("mach", "invalid load command in the header of info %s", safeString(objectId));
 
 	// what was found before a malformed command stays valid
@@ -775,71 +550,6 @@ void MachInfo::processMachHeader(void *header) {
 		stringtable_size = info.stringtable_size;
 	}
 }
-#else
-void MachInfo::processMachHeader(void *header) {
-	auto mh = static_cast<mach_header_native *>(header);
-	size_t headerSize = sizeof(mach_header_native);
-
-	// point to the first load command
-	auto addr    = static_cast<uint8_t *>(header) + headerSize;
-	auto endaddr = static_cast<uint8_t *>(header) + HeaderSize;
-	// iterate over all load cmds and retrieve required info to solve symbols
-	// __LINKEDIT location and symbol/string table location
-	for (uint32_t i = 0; i < mh->ncmds; i++) {
-		auto loadCmd = reinterpret_cast<load_command *>(addr);
-
-		if (!isAligned(loadCmd)) {
-			SYSLOG("mach", "invalid command %u position in %s", i, safeString(objectId));
-			return;
-		}
-
-		if (!fitsBuffer(addr, sizeof(load_command), endaddr) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr) ||
-			(loadCmd->cmd == SegmentTypeNative && !fitsBuffer(addr, sizeof(segment_command_native), endaddr)) ||
-			(loadCmd->cmd == LC_SYMTAB && !fitsBuffer(addr, sizeof(symtab_command), endaddr))) {
-			SYSLOG("mach", "header command %u of info %s exceeds header size", i, safeString(objectId));
-			return;
-		}
-
-		if (loadCmd->cmd == SegmentTypeNative) {
-			auto segCmd = reinterpret_cast<segment_command_native *>(loadCmd);
-			// use this one to retrieve the original vm address of __TEXT so we can compute kernel aslr slide
-			if (!strncmp(segCmd->segname, "__TEXT", sizeof(segCmd->segname))) {
-				DBGLOG("mach", "header processing found TEXT");
-				disk_text_addr = segCmd->vmaddr;
-			} else if (!strncmp(segCmd->segname, "__LINKEDIT", sizeof(segCmd->segname))) {
-				DBGLOG("mach", "header processing found LINKEDIT");
-				sym_fileoff = segCmd->fileoff;
-				sym_size = (size_t)segCmd->filesize;
-			}
-		}
-		// table information available at LC_SYMTAB command
-		else if (loadCmd->cmd == LC_SYMTAB) {
-			DBGLOG("mach", "header processing found SYMTAB");
-			auto symtab_cmd = reinterpret_cast<symtab_command *>(loadCmd);
-			symboltable_fileoff = symtab_cmd->symoff;
-			symboltable_nr_symbols = symtab_cmd->nsyms;
-			stringtable_fileoff = symtab_cmd->stroff;
-			stringtable_size = symtab_cmd->strsize;
-		}
-		// the same command again would change nothing
-		if (loadCmd->cmdsize == 0) break;
-		addr += loadCmd->cmdsize;
-	}
-	
-#if defined(__i386__)
-	// 32-bit MH_OBJECT does not have a __LINKEDIT segment for symbols
-	if (mh->filetype == MH_OBJECT && symboltable_fileoff && !sym_fileoff) {
-		if (symboltable_fileoff < stringtable_fileoff) {
-			sym_fileoff = symboltable_fileoff;
-			sym_size = (stringtable_fileoff - symboltable_fileoff) + stringtable_size;
-		} else {
-			sym_fileoff = stringtable_fileoff;
-			sym_size = (symboltable_fileoff - stringtable_fileoff) + (symboltable_nr_symbols * sizeof(struct nlist));
-		}
-	}
-#endif
-}
-#endif /* LILU_MACH_RUST */
 
 void MachInfo::updatePrelinkInfo() {
 	if (!prelink_dict && isKernel && file_buf) {
@@ -927,7 +637,6 @@ uint8_t *MachInfo::findImage(const char *identifier, uint32_t &imageSize, mach_v
 	return nullptr;
 }
 
-#if defined(LILU_MACH_RUST)
 kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 *segment) {
 	if (segment->nsects == 0) {
 		return KERN_FAILURE;
@@ -950,48 +659,6 @@ kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 
 
 	return KERN_SUCCESS;
 }
-#else
-kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 *segment) {
-	auto section = reinterpret_cast<section_64 *>(segment + 1);
-	mach_vm_address_t last_slot_start = 0;
-	mach_vm_address_t last_slot_end = 0;
-	size_t idx = 0;
-	
-	if (segment->nsects == 0) {
-		return KERN_FAILURE;
-	}
-	
-	// First space is between the mach load commands and first section (usually __text)
-	if (section->addr < reinterpret_cast<mach_vm_address_t>(hdr) + sizeof(*hdr) + hdr->sizeofcmds) {
-		SYSLOG("mach", "Invalid section address for address slots");
-		return KERN_FAILURE;
-	}
-	
-	address_slots = reinterpret_cast<mach_vm_address_t>(hdr) + sizeof(*hdr) + hdr->sizeofcmds;
-	address_slots_end = section->addr;
-
-	// Find last section
-	for (idx = 0; idx < segment->nsects - 1; section++, idx++) {}
-	
-	// Second potential space is between the last section and the end of the segment
-	last_slot_start = section->addr + section->size;
-	last_slot_end = segment->vmaddr + segment->vmsize;
-	
-	DBGLOG("mach", "Potential slots: " PRIKADDR " - " PRIKADDR " : " PRIKADDR " - " PRIKADDR,
-		   CASTKADDR(address_slots), CASTKADDR(address_slots_end),
-		   CASTKADDR(last_slot_start), CASTKADDR(last_slot_end));
-	
-	if (last_slot_start > segment->vmaddr && last_slot_end > last_slot_start &&
-		(last_slot_end - last_slot_start) > (address_slots_end - address_slots)) {
-		address_slots = last_slot_start;
-		address_slots_end = last_slot_end;
-	}
-	
-	DBGLOG("mach", "activating slots for %s in " PRIKADDR " - " PRIKADDR, objectId, CASTKADDR(address_slots), CASTKADDR(address_slots_end));
-	
-	return KERN_SUCCESS;
-}
-#endif /* LILU_MACH_RUST */
 
 kern_return_t MachInfo::kcGetRunningAddresses(mach_vm_address_t slide) {
 #if defined (__i386__)
@@ -1221,45 +888,11 @@ void MachInfo::getRunningPosition(uint8_t * &header, size_t &size) {
 	DBGLOG("mach", "getRunningPosition %p of memory %lu size", header, size);
 }
 
-#if defined(LILU_MACH_RUST)
 uint64_t *MachInfo::getUUID(void *header) {
 	if (!header) return nullptr;
 
-	return reinterpret_cast<uint64_t *>(const_cast<uint8_t *>(lilu_mach_find_uuid(static_cast<uint8_t *>(header), HeaderSize)));
+	return reinterpret_cast<uint64_t *>(const_cast<uint8_t *>(lilu_mach_find_uuid(static_cast<uint8_t *>(header), HeaderSize, Image64)));
 }
-#else
-uint64_t *MachInfo::getUUID(void *header) {
-	if (!header) return nullptr;
-
-	auto mh = static_cast<mach_header_native *>(header);
-	size_t size = sizeof(mach_header_native);
-
-	auto *addr = static_cast<uint8_t *>(header) + size;
-	auto endaddr = static_cast<uint8_t *>(header) + HeaderSize;
-	for (uint32_t i = 0; i < mh->ncmds; i++) {
-		auto loadCmd = reinterpret_cast<load_command *>(addr);
-
-		if (!isAligned(loadCmd)) {
-			SYSLOG("mach", "uuid command %u invalid position in %s", i, safeString(objectId));
-			return nullptr;
-		}
-
-		if (!fitsBuffer(addr, sizeof(load_command), endaddr) || !fitsBuffer(addr, loadCmd->cmdsize, endaddr) ||
-			(loadCmd->cmd == LC_UUID && !fitsBuffer(addr, sizeof(uuid_command), endaddr))) {
-			SYSLOG("mach", "uuid command %u of info %s exceeds header size", i, safeString(objectId));
-			return nullptr;
-		}
-
-		if (loadCmd->cmd == LC_UUID)
-			return reinterpret_cast<uint64_t *>(reinterpret_cast<uuid_command *>(loadCmd)->uuid);
-
-		if (loadCmd->cmdsize == 0) break;
-		addr += loadCmd->cmdsize;
-	}
-
-	return nullptr;
-}
-#endif /* LILU_MACH_RUST */
 
 bool MachInfo::loadUUID(void *header) {
 	// Versions older than 10.5 may not have UUIDs on system binaries.

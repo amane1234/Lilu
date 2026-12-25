@@ -116,7 +116,7 @@ static std::vector<uint8_t> makeImage(size_t size, bool is64, bool wellformed, s
         } else if (cmd == LC_SYMTAB) {
             put32(v, at + 8, below(0x3000)); put32(v, at + 12, below(60)); put32(v, at + 16, below(0x3000)); put32(v, at + 20, below(0x3000));
         } else if (cmd == LC_UUID) {
-            for (int i = 0; i < 16; i++) v[at + 8 + i] = (uint8_t)rnd();
+            for (size_t i = at + 8; i < at + 24 && i < size; i++) v[i] = (uint8_t)rnd();
         }
         n++;
         at += cmdsize;
@@ -127,34 +127,36 @@ static std::vector<uint8_t> makeImage(size_t size, bool is64, bool wellformed, s
     return v;
 }
 
+template <typename N>
 static void test_process_and_uuid(long cases) {
     for (long i = 0; i < cases; i++) {
         bool wf = chance(60);
-        auto img = makeImage(0x2000, true, wf, 0x2000);
+        auto img = makeImage(0x2000, N::is64, wf, 0x2000);
+        put32(img, 12, chance(60) ? MH_OBJECT : below(12));
         // __TEXT / __LINKEDIT names are in the pool: use them more often
         Buf a(img);
         lilu_mach_header_info info;
         memset(&info, 0, sizeof(info));
 
         if (wf) {
-            ref::Ref r;
+            ref::Ref<N> r;
             r.processMachHeader(a.p);
-            bool ok = lilu_mach_process_header(a.p, 0x2000, &info);
+            bool ok = lilu_mach_process_header(a.p, 0x2000, N::is64, &info);
             (void)ok;
             CHECK(r.disk_text_addr == info.disk_text_addr, "text %llx vs %llx", (unsigned long long)r.disk_text_addr, (unsigned long long)info.disk_text_addr);
             CHECK(r.sym_fileoff == info.sym_fileoff && r.sym_size == info.sym_size, "linkedit");
             CHECK(r.symboltable_fileoff == info.symboltable_fileoff && r.symboltable_nr_symbols == info.symboltable_nr_symbols, "symtab");
             CHECK(r.stringtable_fileoff == info.stringtable_fileoff && r.stringtable_size == info.stringtable_size, "strtab");
 
-            uint64_t *u = ref::getUUID(a.p);
-            const uint8_t *ru = lilu_mach_find_uuid(a.p, 0x2000);
+            uint64_t *u = ref::getUUID<N>(a.p);
+            const uint8_t *ru = lilu_mach_find_uuid(a.p, 0x2000, N::is64);
             CHECK((const uint8_t *)u == ru, "uuid %p vs %p", (void *)u, (const void *)ru);
         } else {
             // the original may read outside the buffer here; the port must stay inside it (ASan) and, when it
             // finds a uuid, return a pointer to 16 bytes inside the buffer
-            lilu_mach_process_header(a.p, 0x2000, &info);
-            const uint8_t *ru = lilu_mach_find_uuid(a.p, 0x2000);
-            CHECK(!ru || (ru >= a.p + 32 && ru + 16 <= a.p + 0x2000), "uuid outside buffer");
+            lilu_mach_process_header(a.p, 0x2000, N::is64, &info);
+            const uint8_t *ru = lilu_mach_find_uuid(a.p, 0x2000, N::is64);
+            CHECK(!ru || (ru >= a.p + 28 && ru + 16 <= a.p + 0x2000), "uuid outside buffer");
         }
     }
 }
@@ -169,7 +171,7 @@ static void test_process_cases() {
     put32(v, at, 0x1234); put32(v, at + 4, 0);  // size 0
     Buf a(v);
     lilu_mach_header_info info; memset(&info, 0, sizeof info);
-    bool ok = lilu_mach_process_header(a.p, 0x2000, &info);
+    bool ok = lilu_mach_process_header(a.p, 0x2000, true, &info);
     CHECK(ok && info.have_symtab && info.symboltable_nr_symbols == 3, "size 0 command");
 
     // the last command ends at the end of the buffer and is a segment that does not fit: stops, no read past the end
@@ -179,7 +181,7 @@ static void test_process_cases() {
     put32(w, 0x2000 - 8, LC_SEGMENT_64); put32(w, 0x2000 - 4, 8);
     Buf b(w);
     memset(&info, 0, sizeof info);
-    ok = lilu_mach_process_header(b.p, 0x2000, &info);
+    ok = lilu_mach_process_header(b.p, 0x2000, true, &info);
     CHECK(!ok && !info.have_text, "truncated segment");
 }
 
@@ -271,7 +273,9 @@ static void test_sections(long cases) {
 }
 
 // ---- symbol lookup ----
+template <typename N>
 static void test_symbols(long cases) {
+    const size_t entry = sizeof(typename N::nlist_native);
     for (long i = 0; i < cases; i++) {
         size_t size = 64 + below(2000);
         std::vector<uint8_t> v(size);
@@ -279,17 +283,18 @@ static void test_symbols(long cases) {
         uint64_t fileoff = 0x1000 + 4096 * below(8);
         uint32_t nsyms = below(30);
         uint32_t symoff = (uint32_t)fileoff + 16 * below(4);
-        uint32_t stroff = (uint32_t)fileoff + (uint32_t)(nsyms * 16 + 64 + below(128)) ;
+        uint32_t stroff = (uint32_t)fileoff + (uint32_t)(nsyms * entry + 64 + below(128)) ;
         if (chance(5)) stroff = (uint32_t)(fileoff + below((uint32_t)size));
         if (chance(3)) symoff = (uint32_t)(fileoff + size - below(40));
         static const char *names[] = {"_foo", "_bar", "_kernel_task", "_a_longer_symbol_name_for_the_test", "_x", ""};
         for (uint32_t s = 0; s < nsyms; s++) {
-            size_t at = symoff - fileoff + s * 16;
-            if (at + 16 > size) break;
+            size_t at = symoff - fileoff + s * entry;
+            if (at + entry > size) break;
             uint32_t strx = below(200);
             put32(v, at, strx);
             v[at + 4] = chance(20) ? 0x24 : 0x0f;
-            put64(v, at + 8, chance(10) ? 0 : (0xffffff8000000000ull | below(0x100000)));
+            uint64_t value = chance(10) ? 0 : (0xffffff8000000000ull | below(0x100000));
+            if (N::is64) put64(v, at + 8, value); else put32(v, at + 8, (uint32_t)value);
             const char *nm = names[below(5)];
             size_t sa = stroff - fileoff + strx;
             if (sa + strlen(nm) + 1 <= size && chance(90)) memcpy(&v[sa], nm, strlen(nm) + 1);
@@ -298,34 +303,37 @@ static void test_symbols(long cases) {
         if (!*want) want = "_foo";
         Buf a(v);
 
-        ref::Ref r;
+        ref::Ref<N> r;
         r.sym_buf = a.p; r.sym_size = size; r.sym_fileoff = fileoff;
         r.symboltable_fileoff = symoff; r.symboltable_nr_symbols = nsyms; r.stringtable_fileoff = stroff;
         uint64_t rv = r.solveSymbol(want);
         uint64_t pv = 0;
-        bool found = lilu_mach_solve_symbol(a.p, size, fileoff, symoff, nsyms, stroff, want, &pv);
+        bool found = lilu_mach_solve_symbol(a.p, size, fileoff, symoff, nsyms, stroff, N::is64, want, &pv);
         CHECK(rv == (found ? pv : 0), "symbol %s: %llx vs found %d %llx", want, (unsigned long long)rv, found, (unsigned long long)pv);
     }
+}
+
+static void test_symbol_cases() {
     // an offset below the start of the buffer finds nothing (the original rejects the wrapped pointer)
     std::vector<uint8_t> v(256, 0);
     Buf a(v);
     uint64_t pv;
-    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0x1000, 4, 0x2000, "_foo", &pv), "symtab below buffer");
-    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0x2000, 4, 0x1000, "_foo", &pv), "strtab below buffer");
-    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0xfffffff0u, 1000000, 0xfffffff0u, "_foo", &pv), "huge offsets");
-    CHECK(!lilu_mach_solve_symbol(a.p, 0, 0, 0, 1000, 0, "_foo", &pv), "empty buffer");
+    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0x1000, 4, 0x2000, true, "_foo", &pv), "symtab below buffer");
+    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0x2000, 4, 0x1000, true, "_foo", &pv), "strtab below buffer");
+    CHECK(!lilu_mach_solve_symbol(a.p, 256, 0x2000, 0xfffffff0u, 1000000, 0xfffffff0u, true, "_foo", &pv), "huge offsets");
+    CHECK(!lilu_mach_solve_symbol(a.p, 0, 0, 0, 1000, 0, true, "_foo", &pv), "empty buffer");
 
     // An undefined symbol is only a reference to another binary. The original returns its value, 0, plus the slide.
     std::vector<uint8_t> u(64, 0);
     memcpy(&u[32], "_foo", 5);
     u[4] = 0x01; // N_UNDF | N_EXT
     Buf c(u);
-    CHECK(!lilu_mach_solve_symbol(c.p, 64, 0x1000, 0x1000, 1, 0x1020, "_foo", &pv), "undefined symbol");
+    CHECK(!lilu_mach_solve_symbol(c.p, 64, 0x1000, 0x1000, 1, 0x1020, true, "_foo", &pv), "undefined symbol");
     u[16 + 4] = 0x0f; // N_SECT | N_EXT
     put64(u, 16 + 8, 0x1234);
     Buf d(u);
     pv = 0;
-    CHECK(lilu_mach_solve_symbol(d.p, 64, 0x1000, 0x1000, 2, 0x1020, "_foo", &pv) && pv == 0x1234, "defined after undefined symbol");
+    CHECK(lilu_mach_solve_symbol(d.p, 64, 0x1000, 0x1000, 2, 0x1020, true, "_foo", &pv) && pv == 0x1234, "defined after undefined symbol");
 }
 
 // ---- address slots ----
@@ -351,11 +359,13 @@ int main() {
     // CASES_ONLY=name runs one group (for timing)
     const char *only = getenv("CASES_ONLY");
     auto want = [&](const char *n) { return !only || !strcmp(only, n); };
-    if (want("cases")) test_process_cases();
-    if (want("process")) test_process_and_uuid(cases);
+    if (want("cases")) { test_process_cases(); test_symbol_cases(); }
+    if (want("process")) test_process_and_uuid<ref::Native64>(cases);
+    if (want("process32")) test_process_and_uuid<ref::Native32>(cases);
     if (want("classify")) test_classify(cases);
     if (want("sections")) test_sections(cases);
-    if (want("symbols")) test_symbols(cases);
+    if (want("symbols")) test_symbols<ref::Native64>(cases);
+    if (want("symbols32")) test_symbols<ref::Native32>(cases);
     if (want("slots")) test_slots(cases);
     printf("mach_diff: %ld checks, %ld failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

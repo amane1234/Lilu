@@ -4,7 +4,7 @@
 //
 //  The LZVN and LZSS decoders of Compression::decompress() (kern_compression.cpp), implemented in Rust
 //  (LiluMachCoreRust/src/lzvn.rs and lzss.rs, linked from the same object as kern_mach_core.h).
-//  lzvn/lzvn.c and decompress_lzss() stay for the 32-bit (ACID32) build; Tests/CompressionDiff.cpp compares the two.
+//  Tests/lzvn/lzvn.c and Tests/CompressionReference.hpp hold the C they replaced; Tests/CompressionDiff.cpp compares the two.
 //
 //  The compressed data is untrusted: every read and write stays inside the two buffers.
 //

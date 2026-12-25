@@ -1,5 +1,6 @@
 # Host tests of the Rust code in LiluMachCoreRust against the C and C++ it replaced: the Mach-O reader
 # (MachReference.hpp) and the LZVN/LZSS decoders (lzvn/lzvn.c, CompressionReference.hpp).
+# The kext has only the Rust code, the C and C++ are kept here for comparison.
 #   make -C Tests test-rust            # needs cargo (rustup) on PATH
 #   make -C Tests test-rust CASES=1000000
 # and of the instruction lengths of hde, which needs no cargo:
@@ -28,10 +29,10 @@ build/rust-object: $(RUST_SRC) ../LiluMachCoreRust/build-object.sh
 build/mach_diff: MachDiff.cpp MachReference.hpp MachCompat.h ../Lilu/Sources/kern_mach_core.h build/rust-object
 	$(CXX) $(CXXFLAGS) MachDiff.cpp $(RUST_OBJ) -o $@
 
-# lzvn.c as the kext builds it, with stand-ins for its two kernel headers
-build/lzvn.o: ../lzvn/lzvn.c ../lzvn/lzvn.h
+# lzvn.c as the kext built it, with stand-ins for its two kernel headers
+build/lzvn.o: lzvn/lzvn.c lzvn/lzvn.h
 	mkdir -p build
-	$(CC) -std=gnu11 -g -O1 -w $(SAN) -idirafter compat -I../lzvn -c ../lzvn/lzvn.c -o $@
+	$(CC) -std=gnu11 -g -O1 -w $(SAN) -idirafter compat -Ilzvn -c lzvn/lzvn.c -o $@
 
 build/compression_diff: CompressionDiff.cpp CompressionReference.hpp ../Lilu/Sources/kern_compression_core.h build/lzvn.o build/rust-object
 	$(CXX) $(CXXFLAGS) -Wno-sign-compare -Wno-parentheses CompressionDiff.cpp build/lzvn.o $(RUST_OBJ) -o $@
