@@ -364,9 +364,18 @@ DeviceInfo *DeviceInfo::create() {
 					DBGLOG("dev", "found PCI root %s", safeString(pciRootObj->getName()));
 
 					// PCI is strictly not guaranteed to be ready at this time, check it just in case.
-					while (OSDynamicCast(OSBoolean, pciRootObj->getProperty("IOPCIConfigured")) != kOSBooleanTrue) {
-						DBGLOG("dev", "waiting on PCI root %s configuration", safeString(pciRootObj->getName()));
+					// Do not wait forever, a root that is never configured would prevent all the plugins from working.
+					static constexpr size_t MaxConfigureAttempts {30000};
+					size_t attempt = 0;
+					while (OSDynamicCast(OSBoolean, pciRootObj->getProperty("IOPCIConfigured")) != kOSBooleanTrue && attempt < MaxConfigureAttempts) {
+						DBGLOG_COND(attempt % 1000 == 0, "dev", "waiting on PCI root %s configuration", safeString(pciRootObj->getName()));
 						IOSleep(1);
+						attempt++;
+					}
+
+					if (attempt == MaxConfigureAttempts) {
+						SYSLOG("dev", "ignoring PCI root %s, which is not configured", safeString(pciRootObj->getName()));
+						continue;
 					}
 
 					list->grabDevicesFromPciRoot(pciRootObj);
@@ -526,7 +535,7 @@ void BaseDeviceInfo::updateFirmwareVendor() {
 					if (len == matching[i].len &&
 						!memcmp(bytes, matching[i].str, len)) {
 						firmwareVendor = matching[i].ven;
-						DBGLOG("dev", "detected %d firmware", firmwareVendor);
+						DBGLOG("dev", "detected %d firmware", static_cast<int>(firmwareVendor));
 						break;
 					}
 				}

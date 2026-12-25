@@ -38,7 +38,7 @@ void KernelPatcher::init() {
 		if (getError() == Error::NoError && id == KernelID) {
 			prelinkInfo = kinfos[KernelID];
 		} else {
-			DBGLOG("patcher", "got %d prelink error and %lu kernel id", getError(), id);
+			DBGLOG("patcher", "got %d prelink error and %lu kernel id", static_cast<int>(getError()), id);
 			clearError();
 		}
 	}
@@ -47,7 +47,7 @@ void KernelPatcher::init() {
 	if (!prelinkInfo) {
 		size_t id = loadKinfo("kernel", kernelPaths, arrsize(kernelPaths), true);
 		if (getError() != Error::NoError || id != KernelID) {
-			DBGLOG("patcher", "got %d error and %lu kernel id", getError(), id);
+			DBGLOG("patcher", "got %d error and %lu kernel id", static_cast<int>(getError()), id);
 			return;
 		}
 	}
@@ -769,7 +769,7 @@ bool KernelPatcher::routeMultipleInternal(size_t id, RouteRequest *requests, siz
 		else
 			request.from = solveSymbol(id, request.symbol);
 		if (!request.from) {
-			SYSLOG("patcher", "failed to solve %s, err %d", request.symbol, getError());
+			SYSLOG("patcher", "failed to solve %s, err %d", request.symbol, static_cast<int>(getError()));
 			clearError();
 			errorsFound = true;
 			if (!force) return false;
@@ -785,7 +785,7 @@ bool KernelPatcher::routeMultipleInternal(size_t id, RouteRequest *requests, siz
 			if (wrapper && wrapper != EINVAL) {
 				DBGLOG("patcher", "wrapped %s", request.symbol);
 			} else {
-				SYSLOG("patcher", "failed to wrap %s, err %d", request.symbol, getError());
+				SYSLOG("patcher", "failed to wrap %s, err %d", request.symbol, static_cast<int>(getError()));
 				clearError();
 				errorsFound = true;
 				if (!force) return false;
@@ -795,7 +795,7 @@ bool KernelPatcher::routeMultipleInternal(size_t id, RouteRequest *requests, siz
 			if (wrapper == 0) {
 				DBGLOG("patcher", "routed %s", request.symbol);
 			} else {
-				SYSLOG("patcher", "failed to route %s, err %d", request.symbol, getError());
+				SYSLOG("patcher", "failed to route %s, err %d", request.symbol, static_cast<int>(getError()));
 				clearError();
 				errorsFound = true;
 				if (!force) return false;

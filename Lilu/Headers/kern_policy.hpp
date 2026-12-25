@@ -45,7 +45,9 @@ public:
 		// Our policies are loaded very early and are static. We cannot unload them.
 		.mpc_loadtime_flags		= 0 /*MPC_LOADTIME_FLAG_UNLOADOK*/,
 		.mpc_field_off			= nullptr,
-		.mpc_runtime_flags		= 0
+		.mpc_runtime_flags		= 0,
+		.mpc_list				= nullptr,
+		.mpc_data				= nullptr
 	} { }
 
 	/**

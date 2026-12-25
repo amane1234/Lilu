@@ -701,7 +701,7 @@ void UserPatcher::patchSharedCache(vm_map_t taskPort, uint32_t slide, cpu_type_t
 							if (comparison) {
 								// a patch may cross a page boundary
 								auto page = place & -PAGE_SIZE;
-								auto pageSize = ((place + patch.size + PAGE_SIZE - 1) & -PAGE_SIZE) - page;
+								auto pageSize = static_cast<vm_size_t>(((place + patch.size + PAGE_SIZE - 1) & -PAGE_SIZE) - page);
 								r = vmProtect(taskPort, (vm_offset_t)page, pageSize, FALSE, VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
 								if (r == KERN_SUCCESS) {
 									DBGLOG("user", "obtained write permssions");

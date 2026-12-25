@@ -142,7 +142,7 @@ public:
 	inline void onPatcherLoadForce(t_patcherLoaded callback, void *user=nullptr) {
 		auto err = onPatcherLoad(callback, user);
 		if (err != Error::NoError)
-			PANIC("api", "onPatcherLoad failed with code %d", err);
+			PANIC("api", "onPatcherLoad failed with code %d", static_cast<int>(err));
 	}
 
 	/**
@@ -181,7 +181,7 @@ public:
 	inline void onKextLoadForce(KernelPatcher::KextInfo *infos, size_t num=1, t_kextLoaded callback=nullptr, void *user=nullptr) {
 		auto err = onKextLoad(infos, num, callback, user);
 		if (err != Error::NoError)
-			PANIC("api", "onKextLoad failed with code %d", err);
+			PANIC("api", "onKextLoad failed with code %d", static_cast<int>(err));
 	}
 
 	/**
@@ -212,7 +212,7 @@ public:
 	inline void onProcLoadForce(UserPatcher::ProcInfo *infos, size_t num=1, UserPatcher::t_BinaryLoaded callback=nullptr, void *user=nullptr, UserPatcher::BinaryModInfo *mods=nullptr, size_t modnum=0) {
 		auto err = onProcLoad(infos, num, callback, user, mods, modnum);
 		if (err != Error::NoError)
-			PANIC("api", "onProcLoad failed with code %d", err);
+			PANIC("api", "onProcLoad failed with code %d", static_cast<int>(err));
 	}
 
 	/**
@@ -246,7 +246,7 @@ public:
 	inline void onEntitlementRequestForce(t_entitlementRequested callback, void *user=nullptr) {
 		auto err = onEntitlementRequest(callback, user);
 		if (err != Error::NoError)
-			PANIC("api", "onEntitlementRequest failed with code %d", err);
+			PANIC("api", "onEntitlementRequest failed with code %d", static_cast<int>(err));
 	}
 
 	/**

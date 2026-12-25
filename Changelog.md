@@ -3,6 +3,7 @@ Lilu Changelog
 #### v1.7.3
 - Added Tiger Lake H CPU model, thanks @Elezorn
 - Added Alder Lake-N CPU model, thanks @wl-danshari
+- Added mobile Alder Lake CPU model
 - Added Raptor Lake-N CPU model, thanks @samuelnotfounds
 - Switched the 32-bit build to the Rust Mach-O, LZVN, and LZSS code, removed the C/C++ version and `LILU_RUST` option
 - Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `tzcnt`, `lzcnt`, and 32-bit addressing
@@ -17,6 +18,8 @@ Lilu Changelog
 - Fixed race condition when patching several processes started at once
 - Fixed dyld shared cache path matching with 10 or more subcaches
 - Fixed infinite wait at boot without board-id or model
+- Fixed infinite wait at boot with a PCI root that is never configured
+- Fixed 32-bit build, and build warnings with newer compilers
 - Fixed lookup patches matching their own output, thanks @kodeaqua
 - Fixed command size checks in `injectPayload`, patch storage, and API lock failure handling, thanks @kodeaqua
 - Fixed EFI variable access reporting success when unavailable, and its arguments on EFI32

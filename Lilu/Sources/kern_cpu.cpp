@@ -134,6 +134,7 @@ void CPUInfo::init() {
 				bdi.cpuGeneration = CpuGeneration::TigerLake;
 				break;
 			case CPU_MODEL_ALDERLAKE_S:
+			case CPU_MODEL_ALDERLAKE_P:
 			case CPU_MODEL_ALDERLAKE_N:
 				bdi.cpuGeneration = CpuGeneration::AlderLake;
 				break;

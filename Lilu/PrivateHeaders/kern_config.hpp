@@ -126,9 +126,12 @@ private:
 	/**
 	 *  TrustedBSD policy options
 	 */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
 	mac_policy_ops policyOps {
 		.mpo_policy_initbsd = policyInitBSD
 	};
+#pragma clang diagnostic pop
 #endif
 
 	/**

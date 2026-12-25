@@ -68,12 +68,12 @@ EXPORT extern "C" kern_return_t ADDPR(kern_start)(kmod_info_t *, void *) {
 			ADDPR(startSuccess) = true;
 			ADDPR(config).pluginStart();
 		} else {
-			SYSLOG("init", "parent said we should not continue %d", error);
+			SYSLOG("init", "parent said we should not continue %d", static_cast<int>(error));
 		}
 
 		lilu.releaseAccess();
 	} else {
-		SYSLOG("init", "failed to call parent %d", error);
+		SYSLOG("init", "failed to call parent %d", static_cast<int>(error));
 	}
 	
 	for (size_t i = 0; i < ADDPR(config).debugArgNum; i++) {

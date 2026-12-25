@@ -95,6 +95,7 @@ namespace CPUInfo {
 		CPU_MODEL_TIGERLAKE_U    =  0x8C,
 		CPU_MODEL_TIGERLAKE_H    =  0x8D,
 		CPU_MODEL_ALDERLAKE_S    =  0x97,
+		CPU_MODEL_ALDERLAKE_P    =  0x9A, /* mobile AlderLake */
 		CPU_MODEL_RAPTORLAKE_S   =  0xB7, /* Raptor Lake B0 stepping */
 		CPU_MODEL_RAPTORLAKE_H   =  0xBA,
 		CPU_MODEL_ALDERLAKE_N    =  0xBE, /* Sharing the same CPU_MODEL with Twin Lake */
