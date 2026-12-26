@@ -9,7 +9,12 @@ Lilu Changelog
 - Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `tzcnt`, `lzcnt`, and 32-bit addressing
 - Fixed function routing with relative instructions in the prologue
 - Fixed function routing with short jumps in the prologue, which failed e.g. for `IOPMrootDomain::setMaintenanceWakeCalendar` on macOS 26 and caused kernel panics on sleep with HibernationFixup
+- Fixed kernel panic when several plugins route the same function regardless of the jump types they use (e.g. IntelBTPatcher, IntelBTUnified, and BTLEAdvFixup)
+- Fixed infinite recursion and address slot reuse when a kext is processed again after reloading
+- Fixed kernel panic when looking up kext symbols after macOS 11+ freed them (`keepsyms=1` and `DisableLinkeditJettison` not used)
+- Increased memory for function routes to 16 KB
 - Fixed missing notifications for kexts loaded or requested along with already loaded kexts
+- Fixed missing notifications for kexts loaded while already loaded kexts are processed
 - Fixed kext loading failures due to unrelated earlier patcher errors
 - Fixed kernel panic when kernel patcher initialisation is retried
 - Fixed infinite loop when replacing with an empty pattern in `findAndReplaceWithMask`

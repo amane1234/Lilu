@@ -674,7 +674,7 @@ private:
 	/**
 	 *  The minimal reasonable memory requirement
 	 */
-	static constexpr size_t TempExecutableMemorySize {4096};
+	static constexpr size_t TempExecutableMemorySize {4096 * 4};
 
 	/**
 	 *  As of 10.12 we seem to be not allowed to call vm_ functions from several places including onKextSummariesUpdated.
@@ -700,6 +700,27 @@ private:
 	 *  @return wrapper pointer on success or 0
 	 */
 	mach_vm_address_t readChain(mach_vm_address_t from, JumpType &jumpType);
+
+	/**
+	 *  Change the destination of a function that is routed already
+	 *
+	 *  @param from         formerly routed function
+	 *  @param to           new destination
+	 *  @param prevJump     jump type returned by readChain
+	 *  @param kernelRoute  kernel change requiring memory protection changes
+	 *
+	 *  @return true on success
+	 */
+	bool redirectRoute(mach_vm_address_t from, mach_vm_address_t to, JumpType prevJump, bool kernelRoute);
+
+	/**
+	 *  Create a jump that can reach any address
+	 *
+	 *  @param to  destination
+	 *
+	 *  @return jump address or 0
+	 */
+	mach_vm_address_t createLongJump(mach_vm_address_t to);
 
 	/**
 	 *  Created routed trampoline page
@@ -752,11 +773,12 @@ private:
 	void processKext(kmod_info_t *kmod, bool loaded);
 	
 	/**
-	 *  Process already loaded kexts once at the start
+	 *  Process already loaded kexts once at the start. The kext list starts with the latest one.
 	 *
-	 *  @param skip  kext to leave out
+	 *  @param first  the first kext to process
+	 *  @param last   the kext to stop at, which is not processed
 	 */
-	void processAlreadyLoadedKexts(kmod_info_t *skip=nullptr);
+	void processAlreadyLoadedKexts(kmod_info_t *first, kmod_info_t *last=nullptr);
 
 	/**
 	 *  Process a kext that has just been loaded, and already loaded kexts if there still is a need
@@ -909,6 +931,22 @@ private:
 		"/System/Library/Kernels/kernel",	//since 10.10
 		"/mach_kernel"
 	};
+
+	/**
+	 *  Performed route
+	 */
+	struct Route {
+		mach_vm_address_t from;  // routed function
+		mach_vm_address_t to;    // new function
+		mach_vm_address_t org;   // what the new function calls as original
+		mach_vm_address_t slot;  // address slot in use or 0
+	};
+
+	/**
+	 *  Performed routes, several of them can share one function. New fields must be added here, at the end:
+	 *  the inline functions of the plugins use the offset of the error code.
+	 */
+	evector<Route> routes;
 };
 
 #endif /* kern_patcher_hpp */

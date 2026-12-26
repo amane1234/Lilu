@@ -95,6 +95,7 @@ void KernelPatcher::deinit() {
 	kinfos.deinit();
 	// This one pointed to one of kinfos
 	prelinkInfo = nullptr;
+	routes.deinit();
 
 	// It is assumed that only one active instance of KernelPatcher is allowed
 	if (kernelWriteLock) {
@@ -407,7 +408,14 @@ void KernelPatcher::activate() {
 #ifdef LILU_KEXTPATCH_SUPPORT
 	if (getKernelVersion() >= KernelVersion::BigSur && waitingForAlreadyLoadedKexts) {
 		waitingForAlreadyLoadedKexts = false;
-		processAlreadyLoadedKexts();
+		// The notifications are ignored until we are activated, and processing the loaded kexts takes time.
+		// Go on until no other thread loads a kext in the meantime.
+		kmod_info_t *processed = nullptr;
+		while (kextKmods && *kextKmods != processed) {
+			kmod_info_t *latest = *kextKmods;
+			processAlreadyLoadedKexts(latest, processed);
+			processed = latest;
+		}
 	}
 #endif
 
@@ -447,41 +455,49 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 		return EINVAL;
 	}
 
-	// If we already routed this function, we simply redirect the original function
-	// to the new one, and call the previous function as "original".
+	// If this function starts with a jump, it was most likely routed by another plugin. Then its jump is redirected to
+	// the new function, and the previous destination is called as "original". This does not depend on the jump types
+	// the plugins ask for, as nothing but the destination changes.
 	JumpType prevJump;
 	mach_vm_address_t trampoline = readChain(from, prevJump);
 	mach_vm_address_t addressSlot = 0;
 	if (trampoline) {
-		// Do not perform double revert
-		revertible = false;
+		// A kext can be processed again, and a reloaded one from a kernel collection keeps its changed code.
+		// Adding the same function to the chain twice would make it call itself forever.
+		for (size_t i = 0; i < routes.size(); i++) {
+			if (routes[i].from == from && routes[i].to == to) {
+				DBGLOG("patcher", PRIKADDR " is already routed to " PRIKADDR, CASTKADDR(from), CASTKADDR(to));
+				if (org) *org = routes[i].org;
+				return buildWrapper ? routes[i].org : 0;
+			}
+		}
+
 		// In case we were requested to make unconditional route, still obey, but this
 		// is an unsupported configuration, as it breaks previous plugin...
 		if (!buildWrapper) trampoline = 0;
-		// Forbid routing multiple times with anything but long and medium functions.
-		// You must update all the plugins sharing function routes with routeMultipleLong call.
-		if (prevJump == JumpType::Short)
-			PANIC("patcher", "previous plugin had short jump type on a multiroute function, this is not allowed");
-		if (jumpType == JumpType::Short)
-			PANIC("patcher", "current plugin has short jump type on a multiroute function, this is not allowed");
+		if (org) *org = trampoline;
 
-		// The space for a long jump is already taken, so keep it long. A short jump would forbid the next route.
-		if (prevJump == JumpType::Long)
-			absolute = true;
-
-		// Make sure to use just 6 bytes for medium routes instead of 14.
-		if (prevJump == JumpType::Medium) {
-			// If this happens, we can corrupt memory. Force everyone use new APIs.
-			if (!info)
-				PANIC("patcher", "trying to use long jump on top of slotted jump, please use routeMultipleLong");
-			addressSlot = info->getAddressSlot();
-			DBGLOG("patcher", "using slotted jumping for previous via " PRIKADDR, CASTKADDR(addressSlot));
-			// If this happens, then we should allow slotted jumping only for Auto type.
-			if (addressSlot == 0)
-				PANIC("patcher", "not enough memory for slotted jumping, this is a bug in Lilu");
+		// This is not reverted, since the first route restores the function.
+		if (!routes.push_back<4>({from, to, trampoline, 0})) {
+			code = Error::MemoryIssue;
+		} else if (redirectRoute(from, to, prevJump, kernelRoute)) {
+			return trampoline;
+		} else {
+			routes.erase(routes.last());
 		}
 
-	} else if (buildWrapper) {
+		SYSLOG("patcher", "cannot redirect the previous route at " PRIKADDR, CASTKADDR(from));
+		if (org) *org = 0;
+		return EINVAL;
+	}
+
+	// The function is not routed, forget about the routes of a kext that used this address before
+	for (size_t i = routes.size(); i > 0; i--) {
+		if (routes[i - 1].from == from)
+			routes.erase(i - 1);
+	}
+
+	if (buildWrapper) {
 		if (info && absolute && (jumpType == JumpType::Auto || jumpType == JumpType::Long)) {
 			addressSlot = info->getAddressSlot();
 			DBGLOG("patcher", "using slotted jumping via " PRIKADDR, CASTKADDR(addressSlot));
@@ -492,6 +508,12 @@ mach_vm_address_t KernelPatcher::routeFunctionInternal(mach_vm_address_t from, m
 
 	// Write original function before making route to avoid null pointer dereference.
 	if (org) *org = trampoline;
+
+	if (!routes.push_back<4>({from, to, trampoline, addressSlot})) {
+		code = Error::MemoryIssue;
+		if (org) *org = 0;
+		return EINVAL;
+	}
 
 	// In case we already a trampoline to return, do not return it.
 	Patch::All *opcode = nullptr, *argument = nullptr, *disp = nullptr;
@@ -831,6 +853,92 @@ mach_vm_address_t KernelPatcher::readChain(mach_vm_address_t from, JumpType &jum
 	return 0;
 }
 
+mach_vm_address_t KernelPatcher::createLongJump(mach_vm_address_t to) {
+	if (tempExecutableMemoryOff + LongJump >= TempExecutableMemorySize) {
+		SYSLOG("patcher", "not enough executable memory for a jump");
+		return 0;
+	}
+
+	auto jump = reinterpret_cast<uint8_t *>(tempExecutableMemory) + tempExecutableMemoryOff;
+	auto address = static_cast<uintptr_t>(to);
+	// A copy is needed, since a static constexpr member has no address
+	auto opcode = LongJumpPrefix;
+#if defined(__i386__)
+	auto argument = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(jump) + MediumJump);
+#else
+	uint32_t argument = 0;
+#endif
+
+	if (MachInfo::setKernelWriting(true, kernelWriteLock) != KERN_SUCCESS)
+		return 0;
+	lilu_os_memcpy(jump, &opcode, sizeof(opcode));
+	lilu_os_memcpy(jump + sizeof(opcode), &argument, sizeof(argument));
+	lilu_os_memcpy(jump + MediumJump, &address, sizeof(address));
+	MachInfo::setKernelWriting(false, kernelWriteLock);
+
+	tempExecutableMemoryOff += LongJump;
+	return reinterpret_cast<mach_vm_address_t>(jump);
+}
+
+bool KernelPatcher::redirectRoute(mach_vm_address_t from, mach_vm_address_t to, JumpType prevJump, bool kernelRoute) {
+	// Other processors may be executing the function, thus every change here is a single write.
+	mach_vm_address_t pointer = 0;
+	if (prevJump == JumpType::Long || prevJump == JumpType::Medium) {
+#if defined(__i386__)
+		pointer = *reinterpret_cast<uint32_t *>(from + sizeof(LongJumpPrefix));
+#else
+		pointer = from + MediumJump + *reinterpret_cast<int32_t *>(from + sizeof(LongJumpPrefix));
+#endif
+		// The function itself may be a jump through a pointer shared with something else, which must not change
+		bool ours = pointer == from + MediumJump;
+		for (size_t i = 0; !ours && i < routes.size(); i++)
+			ours = routes[i].from == from && routes[i].slot == pointer;
+		if (!ours) pointer = 0;
+	}
+
+	int32_t argument = 0;
+	if (!pointer) {
+		// There is only enough space for a short jump
+		auto isReachable = [from, &argument](mach_vm_address_t address) {
+			auto diff = static_cast<int64_t>(address - (from + SmallJump));
+			argument = static_cast<int32_t>(diff);
+			return sizeof(void *) == sizeof(uint32_t) || diff == argument;
+		};
+
+		if (!isReachable(to)) {
+			auto jump = createLongJump(to);
+			if (!jump || !isReachable(jump)) {
+				code = Error::MemoryIssue;
+				return false;
+			}
+		}
+	}
+
+	if (kernelRoute && MachInfo::setKernelWriting(true, kernelWriteLock) != KERN_SUCCESS) {
+		SYSLOG("patcher", "cannot change kernel memory protection");
+		code = Error::MemoryProtection;
+		return false;
+	}
+
+	if (pointer) {
+		*reinterpret_cast<volatile uintptr_t *>(pointer) = static_cast<uintptr_t>(to);
+	} else if (prevJump == JumpType::Short) {
+		*reinterpret_cast<volatile int32_t *>(from + sizeof(SmallJumpPrefix)) = argument;
+	} else {
+		// Bytes 5 and later are not executed anymore
+		patch.s.opcode = SmallJumpPrefix;
+		patch.s.argument = argument;
+		patch.sourceIt<decltype(patch.s)>(from);
+		*reinterpret_cast<volatile uint64_t *>(from) = patch.value64;
+	}
+
+	if (kernelRoute)
+		MachInfo::setKernelWriting(false, kernelWriteLock);
+
+	DBGLOG("patcher", "redirected the previous route at " PRIKADDR " to " PRIKADDR, CASTKADDR(from), CASTKADDR(to));
+	return true;
+}
+
 mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t min, const uint8_t *opcodes, size_t opnum) {
 	// Doing it earlier to workaround stack corruption due to a possible 10.12 bug.
 	// Otherwise in rare cases there will be random KPs with corrupted stack data.
@@ -983,20 +1091,18 @@ void KernelPatcher::processKext(kmod_info_t *kmod, bool loaded) {
 	}
 }
 
-void KernelPatcher::processAlreadyLoadedKexts(kmod_info_t *skip) {
+void KernelPatcher::processAlreadyLoadedKexts(kmod_info_t *first, kmod_info_t *last) {
 	DBGLOG("patcher", "processing already loaded kexts by iterating over all kmods");
 
-	for (kmod_info_t *kmod = *kextKmods; kmod; kmod = kmod->next) {
-		if (kmod != skip)
-			processKext(kmod, true);
-	}
+	for (kmod_info_t *kmod = first; kmod && kmod != last; kmod = kmod->next)
+		processKext(kmod, true);
 }
 
 void KernelPatcher::processLoadedKext(kmod_info_t *kmod) {
 	if (waitingForAlreadyLoadedKexts) {
 		// The new kext is handled below, for it might not have a handler looking for already loaded kexts
 		waitingForAlreadyLoadedKexts = false;
-		processAlreadyLoadedKexts(kmod);
+		processAlreadyLoadedKexts(kmod->next);
 	}
 
 	DBGLOG("patcher", "newly loaded kext is " PRIKADDR " and its name is %.*s (start func is " PRIKADDR ")",

@@ -105,8 +105,8 @@ void MachInfo::deinit() {
 
 kern_return_t MachInfo::initFromMemory() {
 	// Before 11.0 __LINKEDIT is dropped from memory unless keepsyms=1 argument is specified.
-	// With 11.0 for all kernel collections (KC) __LINKEDIT is preserved for both kexts and kernels.
-	// See OSKext::removeKextBootstrap and OSKext::jettisonLinkeditSegment.
+	// With 11.0 this is the same for the boot kernel collection (KC), OpenCore has DisableLinkeditJettison quirk for it.
+	// See areBootSymbolsAvailable, OSKext::removeKextBootstrap and OSKext::jettisonLinkeditSegment.
 	if (getKernelVersion() < KernelVersion::BigSur)
 		return KERN_FAILURE;
 
@@ -362,6 +362,48 @@ kern_return_t MachInfo::setKernelWriting(bool enable, IOSimpleLock *lock) {
 	return res;
 }
 
+#if defined(__x86_64__)
+/**
+ *  Functions to check whether a page is mapped. They are looked up, for the exports depend on the kernel version.
+ */
+static uint32_t (*pmapFindPhys)(void *pmap, uint64_t va);
+static void **kernelPmap;
+
+/**
+ *  Check that the symbols of the boot kernel collection are still in memory.
+ *
+ *  The kernel frees them early at boot unless keepsyms=1 is specified, or DisableLinkeditJettison quirk is enabled in
+ *  OpenCore. Reading them after that is a page fault. The symbols of the other collections stay, but may be paged out.
+ *
+ *  @param base     kernel collection header
+ *  @param symbols  symbol table
+ *  @param size     symbol table size
+ *  @param strings  string table
+ *
+ *  @return false if the symbols cannot be accessed
+ */
+static bool areBootSymbolsAvailable(mach_vm_address_t base, mach_vm_address_t symbols, size_t size, mach_vm_address_t strings) {
+	if (!pmapFindPhys || !kernelPmap || !base)
+		return true;
+
+	auto mh = reinterpret_cast<mach_header_64 *>(base);
+	auto addr = reinterpret_cast<uint8_t *>(base) + sizeof(mach_header_64);
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		auto segCmd = reinterpret_cast<segment_command_64 *>(addr);
+		if (segCmd->cmd == LC_SEGMENT_64 && !strncmp(segCmd->segname, "__LINKEDIT", sizeof(segCmd->segname))) {
+			if (symbols < segCmd->vmaddr || symbols >= segCmd->vmaddr + segCmd->vmsize)
+				return true;
+			break;
+		}
+		addr += segCmd->cmdsize;
+	}
+
+	// The whole segment is freed at once
+	return pmapFindPhys(*kernelPmap, symbols) && pmapFindPhys(*kernelPmap, symbols + (size > 0 ? size - 1 : 0)) &&
+		pmapFindPhys(*kernelPmap, strings);
+}
+#endif
+
 mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 	if (!sym_buf) {
 		SYSLOG("mach", "no loaded symbols buffer found");
@@ -377,6 +419,14 @@ mach_vm_address_t MachInfo::solveSymbol(const char *symbol) {
 		SYSLOG("mach", "no slide is present");
 		return 0;
 	}
+
+#if defined(__x86_64__)
+	if (sym_buf_ro && !areBootSymbolsAvailable(findKernelBase(), reinterpret_cast<mach_vm_address_t>(sym_buf) + symboltable_fileoff - sym_fileoff,
+		symboltable_nr_symbols * sizeof(nlist_64), reinterpret_cast<mach_vm_address_t>(sym_buf) + stringtable_fileoff - sym_fileoff)) {
+		SYSLOG("mach", "cannot find %s, the kernel freed the symbols. Enable DisableLinkeditJettison in OpenCore or use keepsyms=1", symbol);
+		return 0;
+	}
+#endif
 
 	// the lookup itself (Rust, kern_mach_core.h) works on the buffer and returns the value without the slide
 	uint64_t value = 0;
@@ -653,7 +703,8 @@ kern_return_t MachInfo::getAddressSlots(mach_header_64 *hdr, segment_command_64 
 		return KERN_FAILURE;
 	}
 
-	address_slots = static_cast<mach_vm_address_t>(slots);
+	// The slots are changed when several plugins route the same function, a write of an aligned value is atomic
+	address_slots = alignValue(static_cast<mach_vm_address_t>(slots), static_cast<mach_vm_address_t>(sizeof(mach_vm_address_t)));
 	address_slots_end = static_cast<mach_vm_address_t>(slotsEnd);
 
 	DBGLOG("mach", "activating slots for %s in " PRIKADDR " - " PRIKADDR, objectId, CASTKADDR(address_slots), CASTKADDR(address_slots_end));
@@ -756,6 +807,12 @@ kern_return_t MachInfo::kcGetRunningAddresses(mach_vm_address_t slide) {
 	prelink_slid = true;
 	running_mh = inner;
 	memory_size = (size_t)(last_addr - reinterpret_cast<mach_vm_address_t>(inner));
+
+	if (isKernel && !pmapFindPhys) {
+		kernelPmap = reinterpret_cast<void **>(solveSymbol("_kernel_pmap"));
+		pmapFindPhys = reinterpret_cast<decltype(pmapFindPhys)>(solveSymbol("_pmap_find_phys"));
+	}
+
 	return KERN_SUCCESS;
 
 #else
@@ -764,10 +821,12 @@ kern_return_t MachInfo::kcGetRunningAddresses(mach_vm_address_t slide) {
 }
 
 mach_vm_address_t MachInfo::getAddressSlot() {
-	if (address_slots && address_slots + sizeof(mach_vm_address_t) <= address_slots_end) {
+	while (address_slots && address_slots + sizeof(mach_vm_address_t) <= address_slots_end) {
 		auto slot = address_slots;
 		address_slots += sizeof(mach_vm_address_t);
-		return slot;
+		// The free space is zeroed. A reloaded kext from a kernel collection may still use its previous slots.
+		if (*reinterpret_cast<mach_vm_address_t *>(slot) == 0)
+			return slot;
 	}
 	return 0;
 }
