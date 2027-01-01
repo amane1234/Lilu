@@ -148,7 +148,8 @@ size_t KernelPatcher::loadKinfo(KernelPatcher::KextInfo *info) {
 
 	auto idx = loadKinfo(info->id, info->paths, info->pathNum, false,
 	                     info->sys[KextInfo::FSOnly], info->sys[KextInfo::FSFallback]);
-	if (getError() == Error::NoError || getError() == Error::AlreadyDone) {
+	// Do not look at the error code, it may be left from an unrelated earlier failure
+	if (idx != INVALID) {
 		info->loadIndex = idx;
 		DBGLOG("patcher", "loaded kinfo %s at %lu index", info->id, idx);
 	}
