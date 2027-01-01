@@ -5,6 +5,8 @@ Lilu Changelog
 - Added Alder Lake-N CPU model, thanks @wl-danshari
 - Added Raptor Lake-N CPU model, thanks @samuelnotfounds
 - Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `popcnt`, `tzcnt`, `lzcnt`, and 32-bit addressing
+- Fixed function routing with relative instructions and short jumps in the prologue, e.g. `IOPMrootDomain::setMaintenanceWakeCalendar` on macOS 26 used by HibernationFixup
+- Fixed failed function wrapping reported as successful
 
 #### v1.7.2
 - Fixed AMDSupport lockups & panics in macOS 26

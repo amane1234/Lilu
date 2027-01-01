@@ -11,6 +11,8 @@
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_iokit.hpp>
 
+#include "kern_relocate.hpp"
+
 #include <mach/mach_types.h>
 
 #include <IOKit/IOService.h>
@@ -730,7 +732,7 @@ bool KernelPatcher::routeMultipleInternal(size_t id, RouteRequest *requests, siz
 		if (request.to) eraseCoverageInstPrefix(request.from, 5, LongJump);
 		auto wrapper = routeFunctionInternal(request.from, request.to, request.org, kernelRoute, true, jump, kinfos[id], request.org);
 		if (request.org) {
-			if (wrapper) {
+			if (wrapper && wrapper != EINVAL) {
 				DBGLOG("patcher", "wrapped %s", request.symbol);
 			} else {
 				SYSLOG("patcher", "failed to wrap %s, err %d", request.symbol, getError());
@@ -799,27 +801,43 @@ mach_vm_address_t KernelPatcher::createTrampoline(mach_vm_address_t func, size_t
 
 	uint8_t *tempDataPtr = reinterpret_cast<uint8_t *>(tempExecutableMemory) + tempExecutableMemoryOff;
 
-	tempExecutableMemoryOff += off + LongJump + opnum;
+	size_t tempDataSize = TempExecutableMemorySize - tempExecutableMemoryOff;
 
-	if (tempExecutableMemoryOff >= TempExecutableMemorySize) {
+	// This is the minimum, the moved prologue may be longer than the original one
+	if (opnum + off + LongJump >= tempDataSize) {
 		MachInfo::setKernelWriting(false, kernelWriteLock);
-		SYSLOG("patcher", "not enough executable memory requested %ld have %lu", tempExecutableMemoryOff+1, TempExecutableMemorySize);
+		SYSLOG("patcher", "not enough executable memory requested %lu have %lu", opnum + off + LongJump, tempDataSize);
 		code = Error::DisasmFailure;
 	} else {
 		// Copy the opcodes if any
 		if (opnum > 0)
 			lilu_os_memcpy(tempDataPtr, opcodes, opnum);
 
-		// Copy the prologue, assuming it is PIC
-		lilu_os_memcpy(tempDataPtr + opnum, reinterpret_cast<void *>(func), off);
+		// Move the prologue, and fix whatever is not PIC
+		uint8_t *prologue = tempDataPtr + opnum;
+		size_t prologueSize = tempDataSize - opnum - LongJump - 1;
+		size_t moved = Relocation::moveInstructions<sizeof(void *) == sizeof(uint64_t)>(prologue, prologueSize,
+			reinterpret_cast<uintptr_t>(prologue), reinterpret_cast<uint8_t *>(func), func, off, Disassembler::hde_disasm);
+
+		// This memory will be used for the next function, where the leftovers could be mistaken for a jump
+		if (!moved)
+			memset(tempDataPtr, 0, tempDataSize);
 
 		MachInfo::setKernelWriting(false, kernelWriteLock);
+
+		if (!moved) {
+			SYSLOG("patcher", "cannot move the prologue at " PRIKADDR, CASTKADDR(func));
+			code = Error::DisasmFailure;
+			return 0;
+		}
+
+		tempExecutableMemoryOff += opnum + moved + LongJump;
 
 		// Clear previous error to not rely on the user
 		clearError();
 
 		// Add a jump, this one type is honestly irrelevant to us, thus auto.
-		routeFunctionInternal(reinterpret_cast<mach_vm_address_t>(tempDataPtr+opnum+off), func+off, false, true, false);
+		routeFunctionInternal(reinterpret_cast<mach_vm_address_t>(prologue + moved), func+off, false, true, false);
 
 		if (getError() == Error::NoError) {
 			return reinterpret_cast<mach_vm_address_t>(tempDataPtr);
