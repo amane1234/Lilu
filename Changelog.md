@@ -1,15 +1,17 @@
 Lilu Changelog
 ==============
-#### v1.7.3
-- Added Tiger Lake H CPU model, thanks @Elezorn
-- Added Alder Lake-N CPU model, thanks @wl-danshari
-- Added Raptor Lake-N CPU model, thanks @samuelnotfounds
+#### v1.7.4
 - Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `popcnt`, `tzcnt`, `lzcnt`, and 32-bit addressing
 - Fixed function routing with relative instructions and short jumps in the prologue, e.g. `IOPMrootDomain::setMaintenanceWakeCalendar` on macOS 26 used by HibernationFixup
 - Fixed failed function wrapping reported as successful
 - Fixed kext loading failures due to unrelated earlier patcher errors
 - Fixed infinite wait at boot without board-id or model
 - Fixed infinite wait at boot with a PCI root that is never configured
+
+#### v1.7.3
+- Added Tiger Lake H CPU model, thanks @Elezorn
+- Added Alder Lake-N CPU model, thanks @wl-danshari
+- Added Raptor Lake-N CPU model, thanks @samuelnotfounds
 
 #### v1.7.2
 - Fixed AMDSupport lockups & panics in macOS 26
