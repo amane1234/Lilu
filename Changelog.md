@@ -4,6 +4,7 @@ Lilu Changelog
 - Added Tiger Lake H CPU model, thanks @Elezorn
 - Added Alder Lake-N CPU model, thanks @wl-danshari
 - Added Raptor Lake-N CPU model, thanks @samuelnotfounds
+- Fixed instruction length calculation in hde for prefixed immediates, `psadbw`, `maskmovq`, `vmread`, `vmwrite`, `popcnt`, `tzcnt`, `lzcnt`, and 32-bit addressing
 
 #### v1.7.2
 - Fixed AMDSupport lockups & panics in macOS 26
